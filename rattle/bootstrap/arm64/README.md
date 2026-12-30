@@ -36,7 +36,7 @@ A program works with pages of 4 KiB and of 16 KiB, which some newer Android devi
 
 ## Programs without `std`
 
-[`system`](system/src/lib.rt) has a few system calls and threads. A program that uses only it and `core` compiles in about ten minutes on 4 cores, and in one or two when `WORK` has `core` already:
+The first program that uses `std` takes about a quarter of an hour on 4 cores with 16 GB. For quicker tries, [`system`](system/src/lib.rt) has a few system calls and threads. A program that uses only it and `core` takes about ten minutes, or one or two when `WORK` has `core` already:
 
 ```sh
 cat > crates <<END
@@ -52,4 +52,4 @@ It has to be listed as `os`, since only a crate named like one of the library's 
 
 `tests/check.sh` compiles one program with this backend and with rustc for x86-64, and compares what they print. The first runs in QEMU, or on a device if `RUN` is `rattle-android run`. It takes about ten minutes on 4 cores.
 
-The same program has also run on the kernels of Google's ARM64 images for Android 11 (4 KiB pages) and Android 15 (16 KiB pages), in QEMU. It hasn't run on a real device yet. QEMU on x86-64 also orders memory more strictly than ARM's processors may, so it can't show a missing barrier.
+The same program has also run on the kernels of Google's ARM64 images for Android 11 (4 KiB pages) and Android 15 (16 KiB pages), in QEMU. So have two programs with `std`, on the latter. It hasn't run on a real device yet. QEMU on x86-64 also orders memory more strictly than ARM's processors may, so it can't show a missing barrier.

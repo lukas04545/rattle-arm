@@ -10,6 +10,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=bootstrap/arm64 from=bootstrap/backend out=build/arm64/backend
+mkdir -p build/arm64
+
+# Another run may be at the same.
+exec {lock}> build/arm64/lock
+flock $lock
 
 rm -rf $out.new
 mkdir -p $out.new
