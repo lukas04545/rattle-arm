@@ -2,8 +2,10 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# stage0.sh --unproved CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
+# stage0.sh --unproved [--target TARGET] CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
 #
+# TARGET is x86_64-linux, the default, or aarch64-linux, whose backend has no proof. Both compile the same
+# MIR, so a run for one can go on from the WORK of a run for the other.
 # Each line of the file CRATES has a crate's name, its root file and the earlier crates that it uses.
 # The first is core, and the last has main. antt reads no files, and frees no memory while it
 # evaluates. So each step is a process, which prints a module for later ones.
@@ -17,24 +19,35 @@ if [ "${1:-}" != --unproved ]; then
   exit 2
 fi
 shift
+target=x86_64-linux
+if [ "${1:-}" = --target ]; then target=${2:-}; shift 2; fi
+case $target in
+  x86_64-linux) backend=bootstrap/backend steps=reference/stage0
+    proof="\"RattleMiniProof\": \"$(dirname "$(realpath "$0")")/../../bootstrap/proof\"," ;;
+  aarch64-linux) backend=build/arm64/backend steps=build/arm64/stage0 proof= ;;
+  *) echo "error: the target $target is neither x86_64-linux nor aarch64-linux" >&2; exit 2 ;;
+esac
+export target
 
 here=$(dirname "$(realpath "$0")") manifest=$(realpath "$1") output=$(realpath "$2")
 rm -f "$output"
 for list in ${SKIPPED:-} ${UNCOMPILED:-}; do [ -f "$list" ] || { echo "error: there is no file $list" >&2; exit 2; }; done
 "$here/../mounts/generate.sh" --check
 "$here/../../bootstrap/mounts/generate.sh"
+[ $target = x86_64-linux ] || "$here/../../bootstrap/arm64/lay-out.sh"
 mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
-  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here\",\
- \"RattleMini\": \"$here/../../bootstrap/backend\", \"RattleMiniProof\": \"$here/../../bootstrap/proof\",\
+  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here/../../$steps\",\
+ \"RattleMini\": \"$here/../../$backend\", $proof\
  $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
 touch src/Lib.antt
 export imports=$here/imports
 source "$here/../../bootstrap/modules.sh"
 
 # The backend's proof comes first, so that a broken one doesn't wait for the front end.
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
+if [ $target = x86_64-linux ]; then checked="$here/../../bootstrap/proof/src/Theorem.antt"; else checked="$here/../../$backend/src/Program.antt"; fi
+"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$checked" > proof.log 2>&1 ||
   { cat proof.log >&2; exit 1; }
 
 # Writes "104 ∷ 105 ∷" as 'text "hi" ++', which antt checks and loads several times faster.

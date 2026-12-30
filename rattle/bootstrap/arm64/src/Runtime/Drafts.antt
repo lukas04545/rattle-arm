@@ -1,0 +1,155 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An assembler for listings, which are the runtime's own, written for x86-64.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Call, Condition, Imm, Instruction, Jump, JumpIf, LoadAddress, Mov, Rax, RelativeOp, Rsp, Syscall
+from Rattle.object.specs.Code use Code
+from Rattle.object.types use
+    WordLow, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, only_if
+from RattleListing.Listing use
+    Binds, Fragment, Is, Nothing, RefersToLabel, RefersToSymbol, When, WithLabel, ◌▹◌
+from RattleMini.Code use
+    bytes_of, emit, fields, given, invalid, is_valid, jump, jump_back, jump_if, nothing, number_of,
+    piece, size_of, word, words, ◌++◌
+use RattleMini.Code
+from RattleMini.Runtime.Calls use linux_call
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Parts, whose sizes don't depend on where they are
+
+pub data Part : Type 0 where
+  code : RattleMini.Code.Code → Part
+  binds : (label : ℕ) → Part
+  jumps : RelativeOp → (label : ℕ) → Part
+  refers : RelativeOp → Symbol → Part
+
+-- The last register that `Calls` in the listings sets, and its call.
+abbrev pub number_moved : Fragment → Option ℕ
+number_moved (Is (Mov Rax (Imm (pos number)))) = some number
+number_moved _ = none
+
+abbrev pub is_system_call : Fragment → Bool
+is_system_call (Is Syscall) = true
+is_system_call _ = false
+
+abbrev pub call_in : (first rest : Fragment) → Option ℕ
+call_in first rest = elim (is_system_call rest) [ true ↦ number_moved first | false ↦ none ]
+
+abbrev pub Flat : Type 0
+Flat = ℕ × List Part
+
+-- The parts before `rest`, and how many labels there are. `labels` counts those before.
+unfoldable pub flatten : Fragment → (labels : ℕ) → List Part → Flat
+flatten Nothing labels rest = (labels, rest)
+flatten (first ▹ second) labels rest = elim (call_in first second) [
+  | some number ↦ (labels, code (linux_call number) ∷ rest)
+  | none ↦
+      -- The labels are counted from left to right, and the parts are made from right to left.
+      let counted = flatten first labels [] in
+      let later = flatten second counted.0 rest in
+      (later.0, (flatten first labels later.1).1)
+]
+flatten (When true it) labels rest = flatten it labels rest
+flatten (When false _) labels rest = (labels, rest)
+flatten (Is instruction) labels rest = (labels, code (emit instruction) ∷ rest)
+flatten (WithLabel it) labels rest = flatten (it labels) (labels + 1) rest
+flatten (Binds label) labels rest = (labels, binds label ∷ rest)
+flatten (RefersToLabel op label) labels rest = (labels, jumps op label ∷ rest)
+flatten (RefersToSymbol op symbol) labels rest = (labels, refers op symbol ∷ rest)
+
+-- ---- References to symbols. A word after the code has the distance from itself, which goes to x17.
+
+abbrev pub distant : RattleMini.Code.Code → RattleMini.Code.Code
+distant after =
+    -- adr x16, word; ldrsw x17, [x16]; add x17, x16, x17
+    words [ 0x1000_0000 + 8 * (12 + size_of after) + 16, 0xB980_0000 + 0x20 * 16 + 17,
+      fields 0x8B00_0000 17 16 17 ]
+    ++ after
+
+abbrev pub over_word : RattleMini.Code.Code
+over_word = word 0x1400_0002
+
+abbrev pub reference : RelativeOp → RattleMini.Code.Code
+reference Jump = distant (word (0xD61F_0000 + 0x20 * 17))
+reference Call = distant (
+    words
+      [ fields 0xD100_0000 (number_of Rsp) (number_of Rsp) 0 + 1024 * 8, 0xD63F_0000 + 0x20 * 17 ]
+    ++ over_word)
+reference (LoadAddress r) = distant (RattleMini.Code.copy_register (number_of r) 17 ++ over_word)
+reference (JumpIf _) = invalid
+
+-- ---- Placing them
+
+abbrev pub size_of_part : Part → ℕ
+size_of_part (code it) = size_of it
+size_of_part (binds _) = 0
+size_of_part (jumps _ _) = 4
+size_of_part (refers op _) = size_of (reference op) + 4
+
+unfoldable pub find_label : (label here : ℕ) → List Part → Option ℕ
+find_label _ _ [] = none
+find_label label here (binds other ∷ rest) = elim (eqb label other) [
+  | true ↦ some here
+  | false ↦ find_label label here rest
+]
+find_label label here (first ∷ rest) = find_label label (here + size_of_part first) rest
+
+-- `here` is where the jump starts.
+abbrev pub jump_between : RelativeOp → (here target : ℕ) → RattleMini.Code.Code
+jump_between op here target = elim (leb (here + 4) target) [
+  | true ↦ elim op [
+    | Jump ↦ jump (target - (here + 4))
+    | JumpIf condition ↦ jump_if condition (target - (here + 4))
+    | _ ↦ invalid
+  ]
+  | false ↦ elim op [
+    | Jump ↦ jump_back (here + 4 - target)
+    | JumpIf condition ↦ jump_if_back condition (here - target)
+    | _ ↦ invalid
+  ]
+]
+  where
+    jump_if_back : Condition → (distance : ℕ) → RattleMini.Code.Code
+    jump_if_back condition distance =
+        given (ltb distance (2 ^ 20))
+          (word (
+            0x5400_0000 + 8 * (2 ^ 21 - distance) + RattleMini.Code.condition_code condition))
+
+pub record Placed : Type 0 where
+  pub bytes : RattleMini.Code.Code
+  pub relocations : List (Relocation Symbol)
+
+unfoldable pub place : (all : List Part) (here : ℕ) → List Part → Placed
+place _ _ [] = record { bytes = nothing; relocations = [] }
+place all here (first ∷ rest) =
+    let later = place all (here + size_of_part first) rest in
+    elim first [
+      | code it ↦ record later { bytes = it ++ later.bytes }
+      | binds _ ↦ later
+      | jumps op label ↦ elim (find_label label 0 all) [
+        | some target ↦ record later { bytes = jump_between op here target ++ later.bytes }
+        | none ↦ record later { bytes = invalid ++ later.bytes }
+      ]
+      | refers op symbol ↦ record {
+        bytes = reference op ++ piece 4 0 ++ later.bytes;
+        relocations =
+            record { offset = here + size_of (reference op); field = WordLow; target = symbol }
+            ∷ later.relocations;
+      }
+    ]
+
+-- `first` is what the routine does before its listing.
+unfoldable pub assembled : (first : RattleMini.Code.Code) → Fragment → Option Code
+assembled first it =
+    let parts = code first ∷ (flatten it 0 []).1 in
+    let placed = place parts 0 parts in
+    only_if (is_valid placed.bytes)
+      (record { bytes = bytes_of placed.bytes; relocations = placed.relocations })

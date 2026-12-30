@@ -1,0 +1,395 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prints a digest for each group of operations, which ../check.sh compares with those of rustc's build.
+//! It uses only `core` and ../system.
+
+#![dialect(Rust)]
+
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use os::{close, openat, read, spawn, wait, wake_all, write_all};
+
+fn print(bytes: &[u8]) {
+    write_all(1, bytes);
+}
+
+fn report(name: &[u8], value: u64) {
+    let mut digits = [b'0'; 17];
+    let mut rest = value;
+    let mut i = 16;
+    digits[16] = b'\n';
+    while i > 0 {
+        i -= 1;
+        let digit = (rest % 16) as u8;
+        digits[i] = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
+        rest = rest / 16;
+    }
+    print(name);
+    print(b" ");
+    print(&digits);
+}
+
+fn mix(digest: u64, value: u64) -> u64 {
+    (digest ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
+}
+
+static WORDS: [u64; 16] = [
+    0, 1, 2, 7, 31, 63, 64, 255, 0x7fff, 0x8000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff,
+    0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff,
+];
+
+fn unsigned64() -> u64 {
+    let mut d = 1;
+    for &a in &WORDS {
+        d = mix(d, a.leading_zeros() as u64);
+        d = mix(d, a.trailing_zeros() as u64);
+        d = mix(d, a.count_ones() as u64);
+        d = mix(d, a.swap_bytes());
+        d = mix(d, !a);
+        for &b in &WORDS {
+            d = mix(d, a.wrapping_add(b));
+            d = mix(d, a.wrapping_sub(b));
+            d = mix(d, a.wrapping_mul(b));
+            d = mix(d, a.wrapping_shl(b as u32));
+            d = mix(d, a.wrapping_shr(b as u32));
+            d = mix(d, a.rotate_left(b as u32));
+            d = mix(d, a & b);
+            d = mix(d, a | b);
+            d = mix(d, a.saturating_sub(b));
+            d = mix(d, a.saturating_add(b));
+            d = mix(d, a.overflowing_mul(b).1 as u64);
+            d = mix(d, (a < b) as u64 + 2 * (a <= b) as u64 + 4 * (a == b) as u64);
+            if b != 0 {
+                d = mix(d, a / b);
+                d = mix(d, a % b);
+            }
+        }
+    }
+    d
+}
+
+fn signed64() -> u64 {
+    let mut d = 2;
+    for &x in &WORDS {
+        for &y in &WORDS {
+            let (a, b) = (x as i64, y as i64);
+            d = mix(d, a.wrapping_shr(b as u32) as u64);
+            d = mix(d, a.overflowing_add(b).1 as u64);
+            d = mix(d, a.overflowing_sub(b).1 as u64);
+            d = mix(d, a.overflowing_mul(b).1 as u64);
+            d = mix(d, a.saturating_add(b) as u64);
+            d = mix(d, (a < b) as u64 + 2 * (a >= b) as u64);
+            if b != 0 && b != -1 {
+                d = mix(d, (a / b) as u64);
+                d = mix(d, (a % b) as u64);
+            }
+        }
+    }
+    d
+}
+
+fn narrow() -> u64 {
+    let mut d = 3;
+    for &x in &WORDS {
+        for &y in &WORDS {
+            let (a, b) = (x as u32, y as u32);
+            d = mix(d, a.wrapping_add(b) as u64);
+            d = mix(d, a.wrapping_mul(b) as u64);
+            d = mix(d, a.wrapping_shl(b) as u64);
+            d = mix(d, a.rotate_left(b) as u64);
+            d = mix(d, a.leading_zeros() as u64);
+            d = mix(d, a.overflowing_mul(b).1 as u64);
+            let (a, b) = (x as i32, y as i32);
+            d = mix(d, a.wrapping_sub(b) as u64);
+            d = mix(d, a.wrapping_shr(b as u32) as u64);
+            d = mix(d, a.overflowing_add(b).1 as u64);
+            if b != 0 && b != -1 {
+                d = mix(d, (a / b) as u64);
+                d = mix(d, (a % b) as u64);
+            }
+            let (a, b) = (x as u16, y as u16);
+            d = mix(d, a.wrapping_add(b) as u64);
+            d = mix(d, a.wrapping_mul(b) as u64);
+            d = mix(d, a.overflowing_add(b).1 as u64);
+            d = mix(d, a.swap_bytes() as u64);
+            let (a, b) = (x as i8, y as i8);
+            d = mix(d, a.wrapping_add(b) as u64);
+            d = mix(d, a.wrapping_mul(b) as u64);
+            d = mix(d, a.overflowing_mul(b).1 as u64);
+            d = mix(d, a.wrapping_shr(b as u32) as u64);
+            d = mix(d, (a < b) as u64);
+            if b != 0 && b != -1 {
+                d = mix(d, (a / b) as u64);
+                d = mix(d, (a % b) as u64);
+            }
+            let (a, b) = (x as u8, y as u8);
+            d = mix(d, a.leading_zeros() as u64);
+            d = mix(d, a.wrapping_sub(b) as u64);
+            d = mix(d, a.overflowing_sub(b).1 as u64);
+        }
+    }
+    d
+}
+
+fn wide() -> u64 {
+    let mut d = 4;
+    for &x in &WORDS {
+        for &y in &WORDS {
+            let a = (x as u128) * 0x1_0000_0001 + (y as u128);
+            let b = (y as u128) << 3;
+            let sum = a.wrapping_add(b);
+            let product = a.wrapping_mul(b);
+            let shifted = a >> (y % 128) as u32;
+            d = mix(d, sum as u64);
+            d = mix(d, (sum >> 64) as u64);
+            d = mix(d, product as u64);
+            d = mix(d, (product >> 64) as u64);
+            d = mix(d, shifted as u64);
+            d = mix(d, (a < b) as u64);
+        }
+    }
+    d
+}
+
+static FLOATS: [f64; 14] = [
+    0.0, -0.0, 1.0, -1.5, 2.5, 0.1, 3.5, 1e10, -1e19, 1e300, 1e-310, 4294967296.5, f64::INFINITY,
+    f64::NEG_INFINITY,
+];
+
+fn floats64() -> u64 {
+    let mut d = 5;
+    for &a in &FLOATS {
+        d = mix(d, a.abs().to_bits());
+        d = mix(d, (-a).to_bits());
+        d = mix(d, a.floor().to_bits());
+        d = mix(d, a.ceil().to_bits());
+        d = mix(d, a.trunc().to_bits());
+        d = mix(d, a.round().to_bits());
+        d = mix(d, (a as f32).to_bits() as u64);
+        d = mix(d, a as i64 as u64);
+        d = mix(d, a as u64);
+        d = mix(d, a as i32 as u64);
+        d = mix(d, a as u8 as u64);
+        if a >= 0.0 {
+            d = mix(d, a.sqrt().to_bits());
+        }
+        for &b in &FLOATS {
+            // A NaN's bits are the machine's own.
+            for x in [a + b, a - b, a * b, a / b, a.mul_add(b, 0.25)] {
+                d = mix(d, if x.is_nan() { 1 } else { x.to_bits() });
+            }
+            d = mix(d, (a < b) as u64 + 2 * (a <= b) as u64 + 4 * (a == b) as u64 + 8 * (a != b) as u64);
+            d = mix(d, a.min(b).to_bits() & !(1 << 63));
+        }
+    }
+    let nan = f64::INFINITY - f64::INFINITY;
+    d = mix(d, (nan < 1.0) as u64 + 2 * (nan >= 1.0) as u64 + 4 * (nan == nan) as u64 + 8 * (nan != nan) as u64);
+    mix(d, nan as i64 as u64)
+}
+
+fn floats32() -> u64 {
+    let mut d = 6;
+    for &x in &FLOATS {
+        let a = x as f32;
+        d = mix(d, a.floor().to_bits() as u64);
+        d = mix(d, a as i32 as u64);
+        d = mix(d, (a as f64).to_bits());
+        for &y in &FLOATS {
+            let b = y as f32;
+            for x in [a + b, a - b, a * b, a / b] {
+                d = mix(d, if x.is_nan() { 1 } else { x.to_bits() as u64 });
+            }
+            d = mix(d, (a > b) as u64);
+        }
+    }
+    for &w in &WORDS {
+        d = mix(d, (w as f64).to_bits());
+        d = mix(d, (w as i64 as f64).to_bits());
+        d = mix(d, (w as f32).to_bits() as u64);
+        d = mix(d, (w as i32 as f32).to_bits() as u64);
+    }
+    d
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(5);
+
+fn atomics() -> u64 {
+    let mut d = 7;
+    let (a, b, c) = (AtomicU32::new(9), AtomicU16::new(65535), AtomicU8::new(250));
+    let flag = AtomicBool::new(false);
+    for i in 0..20 {
+        d = mix(d, COUNTER.fetch_add(i, Ordering::SeqCst));
+        d = mix(d, a.fetch_add(i as u32, Ordering::Relaxed) as u64);
+        d = mix(d, b.fetch_add(1, Ordering::AcqRel) as u64);
+        d = mix(d, c.fetch_add(3, Ordering::Acquire) as u64);
+        d = mix(d, flag.swap(i % 3 == 0, Ordering::SeqCst) as u64);
+        d = mix(d, match COUNTER.compare_exchange(15, 1000 + i, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(old) => old,
+            Err(old) => old + 1,
+        });
+        d = mix(d, match c.compare_exchange(3, 7, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(old) => old as u64,
+            Err(old) => old as u64 + 256,
+        });
+    }
+    a.store(77, Ordering::Release);
+    mix(mix(d, a.load(Ordering::Acquire) as u64), COUNTER.load(Ordering::SeqCst))
+}
+
+#[derive(Clone, Copy)]
+struct Record {
+    a: u8,
+    b: u64,
+    c: [u16; 5],
+    d: f32,
+}
+
+enum Shape {
+    Point,
+    Circle(f64),
+    Box { width: u32, height: u32 },
+}
+
+trait Measure {
+    fn measure(&self) -> u64;
+}
+
+impl Measure for Shape {
+    fn measure(&self) -> u64 {
+        match self {
+            Shape::Point => 1,
+            Shape::Circle(radius) => (radius * radius * 3.0) as u64,
+            Shape::Box { width, height } => (*width as u64) * (*height as u64),
+        }
+    }
+}
+
+impl Measure for Record {
+    fn measure(&self) -> u64 {
+        self.b + self.a as u64 + self.c[4] as u64 + self.d as u64
+    }
+}
+
+fn pass_many(a: Record, b: u8, c: Record, d: i16, e: f64, f: Record, g: u128) -> Record {
+    Record {
+        a: a.a ^ b,
+        b: a.b.wrapping_add(c.b).wrapping_mul(g as u64),
+        c: f.c,
+        d: (e as f32) + a.d + d as f32,
+    }
+}
+
+fn data() -> u64 {
+    let mut d = 8;
+    let mut record = Record { a: 1, b: 2, c: [3, 4, 5, 6, 7], d: 8.5 };
+    for i in 0..10 {
+        record = pass_many(record, i as u8, record, -(i as i16), 0.5, record, 7 + i);
+        record.c[(i % 5) as usize] = (i * 1000) as u16;
+        d = mix(d, record.measure());
+    }
+    let shapes = [Shape::Point, Shape::Circle(2.5), Shape::Box { width: 70000, height: 70000 }];
+    for shape in &shapes {
+        let it: &dyn Measure = shape;
+        d = mix(d, it.measure());
+    }
+    let functions: [fn(u64) -> u64; 2] = [double, square];
+    for f in functions {
+        d = mix(d, f(21));
+    }
+    let mut bytes = [0u8; 9000];
+    for i in 0..bytes.len() {
+        bytes[i] = (i * 7) as u8;
+    }
+    let copy = bytes;
+    for &byte in copy.iter().rev().step_by(97) {
+        d = mix(d, byte as u64);
+    }
+    mix(d, (copy == bytes) as u64)
+}
+
+fn double(x: u64) -> u64 {
+    x * 2
+}
+
+fn square(x: u64) -> u64 {
+    x * x
+}
+
+fn deep(n: u64) -> u64 {
+    let room = [n; 100];
+    if n == 0 { 0 } else { room[(n % 100) as usize] + deep(n - 1) }
+}
+
+// `O_DIRECTORY` is one of the flags whose bits the targets don't share.
+fn files() -> u64 {
+    let here = 0xffff_ff9c;
+    let mut bytes = [0u8; 4];
+    unsafe {
+        let folder = openat(here, b"/\0".as_ptr(), 0o200000, 0);
+        let refused = openat(here, b"/dev/null\0".as_ptr(), 0o200000, 0);
+        let zeros = openat(here, b"/dev/zero\0".as_ptr(), 0, 0);
+        let count = read(zeros as u32, bytes.as_mut_ptr(), 4);
+        let closed = close(zeros as u32);
+        let again = close(zeros as u32);
+        (folder >= 0) as u64 + 16 * (count as u64) + 256 * ((-refused) as u64) + 65536 * ((-again) as u64)
+            + (closed as u64)
+    }
+}
+
+const THREADS: u32 = 4;
+const TURNS: u64 = 20000;
+
+static LOCK: AtomicU32 = AtomicU32::new(0);
+static GUARDED: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU32 = AtomicU32::new(0);
+
+// The lock's order is all that keeps the two halves of an update to `GUARDED` together.
+unsafe fn work(own: *mut u64) {
+    let step = unsafe { *own };
+    for i in 0..TURNS {
+        while LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {}
+        GUARDED.store(GUARDED.load(Ordering::Relaxed) + step, Ordering::Relaxed);
+        LOCK.store(0, Ordering::Release);
+        TOTAL.fetch_add(i ^ step, Ordering::Relaxed);
+    }
+    unsafe { *own = deep(100 + step) };
+    FINISHED.fetch_add(1, Ordering::Release);
+    wake_all(FINISHED.as_ptr());
+}
+
+fn threads() -> u64 {
+    let mut own = [1u64, 2, 3, 4];
+    for slot in &mut own {
+        if !unsafe { spawn(work, slot as *mut u64, 1 << 20) } {
+            return 0;
+        }
+    }
+    loop {
+        let finished = FINISHED.load(Ordering::Acquire);
+        if finished == THREADS {
+            break;
+        }
+        unsafe { wait(FINISHED.as_ptr(), finished) };
+    }
+    let mut d = mix(GUARDED.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
+    for value in own {
+        d = mix(d, value);
+    }
+    d
+}
+
+fn main() -> u8 {
+    report(b"unsigned64", unsigned64());
+    report(b"signed64", signed64());
+    report(b"narrow", narrow());
+    report(b"wide", wide());
+    report(b"floats64", floats64());
+    report(b"floats32", floats32());
+    report(b"atomics", atomics());
+    report(b"data", data());
+    report(b"deep", deep(1000));
+    report(b"files", files());
+    report(b"threads", threads());
+    42
+}

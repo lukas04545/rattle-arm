@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations that need a float instruction. The operands go in `d0`, `d1` and `d2`.
+--
+-- A64 has instructions for more of them than SSE2, so this compiles some that `backend/` leaves out.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Bits16, Bits32, Bits64, Bits8, Rax, SignExtend, Width, ZeroExtend
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Arithmetic use
+    Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Operand, Rvalue, Ty, UnaryOp, add, binary, cast, div, eq, ge, gt, i128, int,
+    is_nan, le, lt, mul, mul_add, ne, rounding_cast, saturating_cast, sqrt, sub, to_whole,
+    truncating_cast, u128, unary
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Code use Code, emit, fields, nothing, number_of, set_if, set_number, word, words, ◌++◌
+from RattleMini.Frames use Home, Plan
+from RattleMini.Objects use width_for
+from RattleMini.Statements.Calls use as_word, keep_result, put
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub format_of : Concrete → Option Format
+format_of (scalar (Ty.float format)) = some format
+format_of (scalar (Ty.maybe_nan format)) = some format
+format_of _ = none
+
+-- The opcode for this format, from the one for single precision.
+abbrev pub for_format : Format → (opcode : ℕ) → ℕ
+for_format binary32 opcode = opcode
+for_format binary64 opcode = opcode + 0x40_0000
+
+-- FMOV between a general register and a float's. One of a single zero-extends its bits.
+abbrev pub to_float : Format → (d n : ℕ) → ℕ
+to_float binary32 d n = fields 0x1E27_0000 d n 0
+to_float binary64 d n = fields 0x9E67_0000 d n 0
+
+abbrev pub from_float : Format → (d n : ℕ) → ℕ
+from_float binary32 d n = fields 0x1E26_0000 d n 0
+from_float binary64 d n = fields 0x9E66_0000 d n 0
+
+abbrev pub result_register : ℕ
+result_register = number_of Rax
+
+abbrev pub arithmetic : Format → (opcode : ℕ) → Code
+arithmetic p opcode = words [ fields (for_format p opcode) 0 0 1, from_float p result_register 0 ]
+
+-- FCMP, and then the condition, which is false for a NaN but for `ne`.
+abbrev pub comparison : Format → (condition : ℕ) → Code
+comparison p condition =
+    word (fields (for_format p 0x1E20_2000) 0 0 1) ++ set_if condition result_register
+
+abbrev pub binary_code : BinaryOp → Format → Option Code
+binary_code (add _) p = some (arithmetic p 0x1E20_2800)
+binary_code (sub _) p = some (arithmetic p 0x1E20_3800)
+binary_code (mul _) p = some (arithmetic p 0x1E20_0800)
+binary_code (div _) p = some (arithmetic p 0x1E20_1800)
+binary_code eq p = some (comparison p 0)
+binary_code ne p = some (comparison p 1)
+binary_code gt p = some (comparison p 12)
+binary_code ge p = some (comparison p 10)
+binary_code lt p = some (comparison p 4)
+binary_code le p = some (comparison p 9)
+binary_code _ _ = none
+
+-- FRINTZ, FRINTM, FRINTP, FRINTA and FRINTN.
+abbrev pub rounding_opcode : Rounding → ℕ
+rounding_opcode toward_zero = 0x1E25_C000
+rounding_opcode toward_negative = 0x1E25_4000
+rounding_opcode toward_positive = 0x1E24_C000
+rounding_opcode ties_away = 0x1E26_4000
+rounding_opcode ties_even = 0x1E24_4000
+
+abbrev pub on_itself : Format → (opcode : ℕ) → Code
+on_itself p opcode = words [ fields (for_format p opcode) 0 0 0, from_float p result_register 0 ]
+
+abbrev pub unary_code : UnaryOp → Format → Option Code
+unary_code (sqrt _) p = some (on_itself p 0x1E21_C000)
+unary_code (to_whole _ way) p = some (on_itself p (rounding_opcode way))
+unary_code is_nan p =
+    some (word (fields (for_format p 0x1E20_2000) 0 0 0) ++ set_if 6 result_register)
+unary_code _ _ = none
+
+abbrev pub between_floats : (from to : Format) → Code
+between_floats binary32 binary64 = words [ 0x1E22_C000, from_float binary64 result_register 0 ]
+between_floats binary64 binary32 = words [ 0x1E62_4000, from_float binary32 result_register 0 ]
+between_floats p _ = word (from_float p result_register 0)
+
+-- ---- Integers of up to 64 bits
+
+abbrev pub short_type : Concrete → Option IntTy
+short_type (scalar (int u128)) = none
+short_type (scalar (int i128)) = none
+short_type (scalar (int ty)) = some ty
+short_type _ = none
+
+abbrev pub extend : IntTy → Width → Code
+extend ty w = elim (is_signed ty) [
+  | true ↦ emit (SignExtend Rax w)
+  | false ↦ emit (ZeroExtend Rax w)
+]
+
+-- SCVTF or UCVTF, from a whole register.
+abbrev pub from_integer : IntTy → Format → Code
+from_integer ty p =
+    words [
+      fields (for_format p (cond (is_signed ty) 0x9E22_0000 0x9E23_0000)) 0 result_register 0,
+      from_float p result_register 0
+    ]
+
+-- Limits x9 to x17, if this condition holds between them.
+abbrev pub limit : (bound condition : ℕ) → Code
+limit bound condition =
+    set_number 17 bound
+    ++ words
+        [ fields 0xEB00_0000 31 result_register 17,
+          fields 0x9A80_0000 result_register 17 result_register + 0x1000 * condition ]
+
+-- FCVTZS and FCVTZU round toward zero, saturate at 64 bits, and give 0 for a NaN.
+abbrev pub to_integer : IntTy → Format → Code
+to_integer ty p = elim (is_signed ty) [
+  | true ↦
+      word (fields (for_format p 0x9E38_0000) result_register 0 0)
+      ++ elim (eqb (width ty) 64) [
+        | true ↦ nothing
+        | false ↦ limit (2 ^ (width ty - 1) - 1) 12 ++ limit (2 ^ 64 - 2 ^ (width ty - 1)) 11
+      ]
+  | false ↦
+      word (fields (for_format p 0x9E39_0000) result_register 0 0)
+      ++ elim (eqb (width ty) 64) [ true ↦ nothing | false ↦ limit (2 ^ width ty - 1) 8 ]
+]
+
+mod _ (context : Context) (plan : Plan) where
+  unfoldable pub in_float : Format → (index : ℕ) → Operand → Option Code
+  in_float p index a =
+      bind (as_word context plan a)
+        λ it. some (put Rax it ++ word (to_float p index result_register))
+
+  abbrev pub integer_code : (from : Concrete) → Format → Operand → Option Code
+  integer_code from p a = do
+    ty ← short_type from
+    w ← width_for (width ty / 8)
+    it ← as_word context plan a
+    some (put Rax it ++ extend ty w ++ from_integer ty p)
+
+  unfoldable pub to_a_float : (from to : Ty) → Operand → (result : Home) → Option Code
+  to_a_float from to a result = do
+    old ← concrete context from
+    new ← concrete context to >>= format_of
+    elim (format_of old) [
+      | some format ↦
+          bind (in_float format 0 a)
+            λ first. some (first ++ between_floats format new ++ keep_result result)
+      | none ↦ bind (integer_code old new a) λ code. some (code ++ keep_result result)
+    ]
+
+  unfoldable pub to_an_integer : (from to : Ty) → Operand → (result : Home) → Option Code
+  to_an_integer from to a result = do
+    format ← concrete context from >>= format_of
+    ty ← concrete context to >>= short_type
+    first ← in_float format 0 a
+    some (first ++ to_integer ty format ++ keep_result result)
+
+  unfoldable pub float_code : Rvalue → (result : Home) → Option Code
+  float_code (binary op ty a b) result = do
+    format ← concrete context ty >>= format_of
+    code ← binary_code op format
+    first ← in_float format 0 a
+    second ← in_float format 1 b
+    some (first ++ second ++ code ++ keep_result result)
+  float_code (unary op ty a) result = do
+    format ← concrete context ty >>= format_of
+    code ← unary_code op format
+    first ← in_float format 0 a
+    some (first ++ code ++ keep_result result)
+  -- FMADD d0, d0, d1, d2
+  float_code (mul_add _ ty a b c) result = do
+    format ← concrete context ty >>= format_of
+    first ← in_float format 0 a
+    second ← in_float format 1 b
+    third ← in_float format 2 c
+    some (
+        first
+        ++ second
+        ++ third
+        ++ words [ fields (for_format format 0x1F00_0000) 0 0 1 + 0x400 * 2,
+          from_float format result_register 0 ]
+        ++ keep_result result)
+  float_code (rounding_cast _ from to a) result = to_a_float from to a result
+  float_code (saturating_cast from to a) result = to_an_integer from to a result
+  float_code (truncating_cast from to a) result = to_an_integer from to a result
+  float_code (cast from to a) result = to_a_float from to a result
+  float_code _ _ = none

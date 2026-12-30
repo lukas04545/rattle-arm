@@ -1,0 +1,97 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Paints where fingers touch the screen. ../../../README.md describes the events that it reads
+//! and the frames that it writes. It uses `core` and bootstrap/arm64/system.
+
+#![dialect(Rust)]
+
+use os::{read_all, write_all};
+
+// Android scales each frame to the window.
+const WIDTH: usize = 90;
+const HEIGHT: usize = 160;
+const HEADER: usize = 12;
+const FRAME: usize = HEADER + WIDTH * HEIGHT * 4;
+
+const SIZE: u32 = 1;
+const DOWN: u32 = 2;
+const MOVE: u32 = 3;
+const KEY_DOWN: u32 = 5;
+
+static COLORS: [[u8; 3]; 5] = [[255, 99, 72], [46, 213, 115], [30, 144, 255], [255, 200, 0], [200, 120, 255]];
+
+fn word(bytes: &[u8; 16], index: usize) -> u32 {
+    let at = index * 4;
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn put_word(frame: &mut [u8; FRAME], at: usize, value: u32) {
+    let bytes = value.to_le_bytes();
+    for i in 0..4 {
+        frame[at + i] = bytes[i];
+    }
+}
+
+fn clear(frame: &mut [u8; FRAME]) {
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let at = HEADER + (y * WIDTH + x) * 4;
+            let shade = if (x / 10 + y / 10) % 2 == 0 { 24 } else { 30 };
+            frame[at] = shade;
+            frame[at + 1] = shade;
+            frame[at + 2] = shade + 10;
+            frame[at + 3] = 255;
+        }
+    }
+}
+
+fn paint(frame: &mut [u8; FRAME], center_x: i32, center_y: i32, color: [u8; 3]) {
+    let radius = 5;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let (x, y) = (center_x + dx, center_y + dy);
+            let is_inside = x >= 0 && y >= 0 && x < WIDTH as i32 && y < HEIGHT as i32;
+            if is_inside && dx * dx + dy * dy <= radius * radius {
+                let at = HEADER + (y as usize * WIDTH + x as usize) * 4;
+                for i in 0..3 {
+                    frame[at + i] = color[i];
+                }
+            }
+        }
+    }
+}
+
+fn main() -> u8 {
+    let mut frame = [0u8; FRAME];
+    put_word(&mut frame, 0, 0x3146_5452);
+    put_word(&mut frame, 4, WIDTH as u32);
+    put_word(&mut frame, 8, HEIGHT as u32);
+    clear(&mut frame);
+    if !write_all(1, &frame) {
+        return 1;
+    }
+
+    let mut strokes = 0;
+    let mut event = [0u8; 16];
+    while read_all(0, &mut event) {
+        let kind = word(&event, 0);
+        let (x, y) = (word(&event, 1) as i32, word(&event, 2) as i32);
+        if kind == DOWN {
+            strokes += 1;
+        }
+        if kind == DOWN || kind == MOVE {
+            // The fingers of one gesture have colors of their own.
+            let finger = word(&event, 3) as usize;
+            paint(&mut frame, x, y, COLORS[(strokes + finger) % COLORS.len()]);
+        } else if kind == KEY_DOWN {
+            clear(&mut frame);
+        } else if kind != SIZE {
+            continue;
+        }
+        if !write_all(1, &frame) {
+            return 1;
+        }
+    }
+    0
+}

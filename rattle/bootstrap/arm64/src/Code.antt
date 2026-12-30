@@ -1,0 +1,449 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Machine code, as a tree of pieces, and the A64 instructions for each operation of the backend.
+--
+-- The first half is `backend/`'s. The second gives each of the assembler's operations as A64 code.
+-- `Rsp` is a register of its own (x13), since A64's `sp` can't address what isn't aligned.
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Below, BelowOrEqual, Bits, Bits16,
+    Bits32, Bits64, Bits8, BitsOp, CallIndirect, Cmov, Cmp, Condition, Div, Equal, Greater,
+    GreaterOrEqual, Imm, Imul, Instruction, JumpIndirect, Lea, LeaWide, Less, LessOrEqual, Load,
+    Locked, LockedOp, Lzcnt, Mem, Mov, MovAbs, Mul, NoParity, NotEqual, Or, Parity, Pause, Popcnt,
+    R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Register, Ret, Rsi,
+    Rsp, Sar, Sbb, Set, Shift, ShiftImm, ShiftOp, Shl, Shr, SignExtend, Source, Store, Sub, Tzcnt,
+    Ud2, Width, Xor, ZeroExtend
+from Rattle.object.specs.Code use little_endian
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ
+from RattleMini.Item use Item
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+
+mutual
+  pub data Code : Type 0 where
+    of_size : (size : ℕ) → Parts → Code
+
+  pub data Parts : Type 0 where
+    bytes_in : ℕ → Parts  -- the number's low bytes, lowest first
+    both : (first second : Code) → Parts
+    need : Item → Parts  -- no bytes, but the executable needs this item
+    failure : Parts
+
+abbrev pub piece : (size number : ℕ) → Code
+piece size n = of_size size (bytes_in n)
+
+abbrev pub mention : Item → Code
+mention item = of_size 0 (need item)
+
+-- What can't be compiled.
+abbrev pub invalid : Code
+invalid = of_size 0 failure
+
+abbrev pub size_of : Code → ℕ
+size_of (of_size size _) = size
+
+unfoldable pub is_valid : Code → Bool
+is_valid (of_size _ (bytes_in _)) = true
+is_valid (of_size size (both first second)) = elim (eqb size (size_of first + size_of second)) [
+  | true ↦ elim (is_valid first) [ true ↦ is_valid second | false ↦ false ]
+  | false ↦ false
+]
+is_valid (of_size size (need _)) = eqb size 0
+is_valid (of_size _ failure) = false
+
+unfoldable pub bytes_before : Code → (rest : List ℕ) → List ℕ
+bytes_before (of_size size (bytes_in n)) rest = append (little_endian size n) rest
+bytes_before (of_size _ (both first second)) rest = bytes_before first (bytes_before second rest)
+bytes_before _ rest = rest
+
+abbrev pub bytes_of : Code → List ℕ
+bytes_of code = bytes_before code []
+
+unfoldable pub mentions_before : Code → (rest : List Item) → List Item
+mentions_before (of_size _ (both first second)) rest =
+    mentions_before first (mentions_before second rest)
+mentions_before (of_size _ (need item)) rest = item ∷ rest
+mentions_before _ rest = rest
+
+abbrev pub merged : (size low high : ℕ) → ℕ
+merged size low high = let unit = 256 ^ size in low % unit + unit * high
+
+-- A piece takes in the code before it, until it is this long.
+abbrev pub longest_piece : ℕ
+longest_piece = 200
+
+-- `whole` is `first` and then `rest`.
+unfoldable pub ahead_of : (size n : ℕ) (first rest whole : Code) → Parts
+ahead_of size n (of_size more (bytes_in high)) rest whole = elim (compare more longest_piece) [
+  | Ordering.lt ↦ both (piece (size + more) (merged size n high)) rest
+  | _ ↦ both (piece size n) whole
+]
+ahead_of size n _ _ whole = both (piece size n) whole
+
+unfoldable pub before : (size n : ℕ) → Code → Parts
+before size n (of_size more (bytes_in high)) = elim (compare more longest_piece) [
+  | Ordering.lt ↦ bytes_in (merged size n high)
+  | _ ↦ both (piece size n) (piece more high)
+]
+before size n (of_size total (both first rest)) =
+    ahead_of size n first rest (of_size total (both first rest))
+before size n other = both (piece size n) other
+
+unfoldable pub parts_of : Code → Code → Parts
+parts_of (of_size size (bytes_in n)) b = before size n b
+parts_of a b = both a b
+
+infixr 65 ◌++◌
+unfoldable pub ◌++◌ : Code → Code → Code
+a ++ b = of_size (size_of a + size_of b) (parts_of a b)
+
+unfoldable pub nothing : Code
+nothing = piece 0 0
+
+abbrev pub concat : List Code → Code
+concat [] = nothing
+concat (first ∷ rest) = first ++ concat rest
+
+unfoldable pub given : Bool → Code → Code
+given true code = code
+given false _ = invalid
+
+-- ---- Words of code
+
+abbrev pub word : ℕ → Code
+word n = piece 4 n
+
+abbrev pub words : List ℕ → Code
+words [] = nothing
+words (first ∷ rest) = word first ++ words rest
+
+-- The scratch registers x0 to x8, x16 and x17 hold nothing between two operations. x18 is Android's.
+abbrev pub number_of : Register → ℕ
+number_of Rax = 9
+number_of Rcx = 10
+number_of Rdx = 11
+number_of Rbx = 12
+number_of Rsp = 13
+number_of Rbp = 14
+number_of Rsi = 15
+number_of Rdi = 19
+number_of R8 = 20
+number_of R9 = 21
+number_of R10 = 22
+number_of R11 = 23
+number_of R12 = 24
+number_of R13 = 25
+number_of R14 = 26
+number_of R15 = 27
+
+-- The fields of an instruction with up to three registers.
+abbrev pub fields : (opcode d n m : ℕ) → ℕ
+fields opcode d n m = opcode + d + 0x20 * n + 0x1_0000 * m
+
+-- ---- Numbers in registers
+
+abbrev pub half : (n index : ℕ) → ℕ
+half n index = n / 2 ^ (16 * index) % 0x1_0000
+
+abbrev pub move_half : (opcode d index value : ℕ) → Code
+move_half opcode d index value = word (opcode + 0x20_0000 * index + 0x20 * value + d)
+
+unfoldable pub keep_halves : (d n index fuel : ℕ) → Code
+keep_halves _ _ _ zero = nothing
+keep_halves d n index (suc fuel) = elim (eqb (half n index) 0) [
+  | true ↦ keep_halves d n (suc index) fuel
+  | false ↦ move_half 0xF280_0000 d index (half n index) ++ keep_halves d n (suc index) fuel
+]
+
+-- MOVN for a small negative number, or MOVZ and then a MOVK for each half that isn't zero.
+unfoldable pub set_number : (d n : ℕ) → Code
+set_number d n = elim (leb (2 ^ 64 - 0x1_0000) n) [
+  | true ↦ move_half 0x9280_0000 d 0 (2 ^ 64 - 1 - n)
+  | false ↦ move_half 0xD280_0000 d 0 (half n 0) ++ keep_halves d n 1 3
+]
+
+-- This always takes two instructions, whatever the number, so a function's size doesn't depend on
+-- where things are.
+abbrev pub set_offset : (d n : ℕ) → Code
+set_offset d n =
+    given (ltb n (2 ^ 32))
+      (move_half 0xD280_0000 d 0 (half n 0) ++ move_half 0xF280_0000 d 1 (half n 1))
+
+abbrev pub two_complement : ℤ → ℕ
+two_complement (pos n) = n
+two_complement (negsuc n) = 2 ^ 64 - 1 - n
+
+abbrev pub copy_register : (d n : ℕ) → Code
+copy_register d n = elim (eqb d n) [ true ↦ word 0xD503_201F | false ↦ word (fields 0xAA00_03E0 d 0 n) ]
+
+-- Adds or subtracts, by the opcode for an immediate, a number below 2^24. It keeps the flags.
+unfoldable pub shift_by : (opcode d n amount : ℕ) → Code
+shift_by opcode d n amount = elim (ltb amount 4096) [
+  | true ↦ word (fields opcode d n 0 + 1024 * amount)
+  | false ↦
+      word (fields opcode d n 0 + 0x40_0000 + 1024 * (amount / 4096))
+      ++ word (fields opcode d d 0 + 1024 * (amount % 4096))
+]
+
+-- `d = n + offset`.
+unfoldable pub add_offset : (d n : ℕ) → ℤ → Code
+add_offset d n (pos offset) = elim (ltb offset (2 ^ 24)) [
+  | true ↦ shift_by 0x9100_0000 d n offset
+  | false ↦ set_number 17 offset ++ word (fields 0x8B00_0000 d n 17)
+]
+add_offset d n (negsuc less) = elim (ltb (suc less) (2 ^ 24)) [
+  | true ↦ shift_by 0xD100_0000 d n (suc less)
+  | false ↦ set_number 17 (suc less) ++ word (fields 0xCB00_0000 d n 17)
+]
+
+-- ---- Memory
+
+abbrev pub log_size : Width → ℕ
+log_size Bits8 = 0
+log_size Bits16 = 1
+log_size Bits32 = 2
+log_size Bits64 = 3
+
+-- `kind` is 1 for a load and 0 for a store. `t` is the register, and x16 is scratch.
+abbrev pub unscaled : (kind t : ℕ) → Width → (base nine_bits : ℕ) → Code
+unscaled kind t w base nine_bits =
+    word (fields (0x3800_0000 + 0x4000_0000 * log_size w + 0x40_0000 * kind) t base 0 + 0x1000 * nine_bits)
+
+abbrev pub scaled : (kind t : ℕ) → Width → (base index : ℕ) → Code
+scaled kind t w base index =
+    word (fields (0x3900_0000 + 0x4000_0000 * log_size w + 0x40_0000 * kind) t base 0 + 1024 * index)
+
+unfoldable pub access : (kind t : ℕ) → Width → (base : ℕ) → ℤ → Code
+access kind t w base (pos n) =
+    let unit = 2 ^ log_size w in
+    elim (eqb (n % unit) 0 && ltb (n / unit) 4096) [
+      | true ↦ scaled kind t w base (n / unit)
+      | false ↦ elim (ltb n 256) [
+        | true ↦ unscaled kind t w base n
+        | false ↦ add_offset 16 base (pos n) ++ scaled kind t w 16 0
+      ]
+    ]
+access kind t w base (negsuc n) = elim (ltb n 256) [
+  | true ↦ unscaled kind t w base (511 - n)
+  | false ↦ add_offset 16 base (negsuc n) ++ scaled kind t w 16 0
+]
+
+-- ---- Conditions
+
+abbrev pub condition_code : Condition → ℕ
+condition_code Equal = 0
+condition_code NotEqual = 1
+condition_code AboveOrEqual = 2
+condition_code Below = 3
+condition_code Parity = 6
+condition_code NoParity = 7
+condition_code Above = 8
+condition_code BelowOrEqual = 9
+condition_code GreaterOrEqual = 10
+condition_code Less = 11
+condition_code Greater = 12
+condition_code LessOrEqual = 13
+
+abbrev pub inverse : (condition : ℕ) → ℕ
+inverse n = elim (eqb (n % 2) 0) [ true ↦ n + 1 | false ↦ n - 1 ]
+
+-- Sets a register to 1 or 0.
+abbrev pub set_if : (condition d : ℕ) → Code
+set_if condition d = word (0x9A9F_07E0 + 0x1000 * inverse condition + d)
+
+-- ---- Arithmetic
+
+-- `Cmp` sets the flags, and so do those that carry. A borrow is a clear carry, all along a chain.
+abbrev pub alu_word : AluOp → (d m : ℕ) → ℕ
+alu_word Add d m = fields 0xAB00_0000 d d m
+alu_word Or d m = fields 0xAA00_0000 d d m
+alu_word Adc d m = fields 0xBA00_0000 d d m
+alu_word Sbb d m = fields 0xFA00_0000 d d m
+alu_word And d m = fields 0x8A00_0000 d d m
+alu_word Sub d m = fields 0xEB00_0000 d d m
+alu_word Xor d m = fields 0xCA00_0000 d d m
+alu_word Cmp d m = fields 0xEB00_0000 31 d m
+
+-- With a number below 4096, if the operator takes one.
+unfoldable pub with_small : AluOp → (d n : ℕ) → Code
+with_small Add d n = word (fields 0xB100_0000 d d 0 + 1024 * n)
+with_small Sub d n = word (fields 0xF100_0000 d d 0 + 1024 * n)
+with_small Cmp d n = word (fields 0xF100_0000 31 d 0 + 1024 * n)
+with_small op d n = set_number 17 n ++ word (alu_word op d 17)
+
+unfoldable pub alu : AluOp → (d : ℕ) → Source → Code
+alu op d (Reg other) = word (alu_word op d (number_of other))
+alu op d (Mem a) = access 1 17 Bits64 (number_of a.base) a.offset ++ word (alu_word op d 17)
+alu op d (Imm (pos n)) = elim (ltb n 4096) [
+  | true ↦ with_small op d n
+  | false ↦ set_number 17 n ++ word (alu_word op d 17)
+]
+alu op d (Imm n) = set_number 17 (two_complement n) ++ word (alu_word op d 17)
+
+unfoldable pub multiply : (d : ℕ) → Source → Code
+multiply d (Reg other) = word (fields 0x9B00_7C00 d d (number_of other))
+multiply d (Mem a) =
+    access 1 17 Bits64 (number_of a.base) a.offset ++ word (fields 0x9B00_7C00 d d 17)
+multiply d (Imm n) = set_number 17 (two_complement n) ++ word (fields 0x9B00_7C00 d d 17)
+
+unfoldable pub move_from : (d : ℕ) → Source → Code
+move_from d (Reg other) = copy_register d (number_of other)
+move_from d (Mem a) = access 1 d Bits64 (number_of a.base) a.offset
+move_from d (Imm n) = set_number d (two_complement n)
+
+-- UBFM, or SBFM with the other opcode.
+abbrev pub bit_field : (opcode d n rotated last : ℕ) → Code
+bit_field opcode d n rotated last = word (fields opcode d n rotated + 1024 * last)
+
+abbrev pub last_bit : Width → ℕ
+last_bit Bits8 = 7
+last_bit Bits16 = 15
+last_bit Bits32 = 31
+last_bit Bits64 = 63
+
+abbrev pub zero_extended : (d n : ℕ) → Width → Code
+zero_extended d n w = bit_field 0xD340_0000 d n 0 (last_bit w)
+
+unfoldable pub shift_number : ShiftOp → (d count : ℕ) → Code
+shift_number Shl d count = bit_field 0xD340_0000 d d ((64 - count % 64) % 64) (63 - count % 64)
+shift_number Shr d count = bit_field 0xD340_0000 d d (count % 64) 63
+shift_number Sar d count = bit_field 0x9340_0000 d d (count % 64) 63
+
+abbrev pub shift_opcode : ShiftOp → ℕ
+shift_opcode Shl = 0x9AC0_2000
+shift_opcode Shr = 0x9AC0_2400
+shift_opcode Sar = 0x9AC0_2800
+
+unfoldable pub count_bits : BitsOp → (d n : ℕ) → Code
+count_bits Lzcnt d n = word (fields 0xDAC0_1000 d n 0)
+count_bits Tzcnt d n = word (fields 0xDAC0_0000 d n 0) ++ word (fields 0xDAC0_1000 d d 0)
+count_bits Popcnt d n =
+    -- fmov d0, xn; cnt v0.8b, v0.8b; addv b0, v0.8b; fmov wd, s0
+    words [ fields 0x9E67_0000 0 n 0, 0x0E20_5800, 0x0E31_B800, 0x1E26_0000 + d ]
+
+-- ---- Atomics, for any ARMv8 processor, so without LSE. x1 to x3 are scratch.
+
+abbrev pub sized : Width → (opcode : ℕ) → ℕ
+sized w opcode = opcode + 0x4000_0000 * log_size w
+
+abbrev pub acquire_exclusive : Width → (t base : ℕ) → Code
+acquire_exclusive w t base = word (fields (sized w 0x085F_FC00) t base 0)
+
+abbrev pub release_exclusive : Width → (status t base : ℕ) → Code
+release_exclusive w status t base = word (fields (sized w 0x0800_FC00) t base status)
+
+-- The load of an atomic, which later loads and stores wait for.
+abbrev pub load_acquire : Register → Width → (from : Register) → Code
+load_acquire r w from = word (fields (sized w 0x08DF_FC00) (number_of r) (number_of from) 0)
+
+-- `dmb ish`
+abbrev pub full_barrier : Code
+full_barrier = word 0xD503_3BBF
+
+-- Back to the start of a loop of this many instructions, if x2 isn't zero.
+abbrev pub retry : (instructions : ℕ) → Code
+retry instructions = word (0x3500_0000 + 0x20 * (2 ^ 19 - instructions) + 2)
+
+-- The old value goes to x1. `update` leaves the new one in x3.
+abbrev pub exchange_loop : Width → (update : List ℕ) (count : ℕ) → Code
+exchange_loop w update count =
+    acquire_exclusive w 1 16 ++ words update ++ release_exclusive w 2 3 16 ++ retry (count + 2)
+
+unfoldable pub locked : LockedOp → Width → (r : ℕ) → Code
+locked LockedOp.Swap w r =
+    copy_register 3 r ++ exchange_loop w [] 0 ++ copy_register r 1
+locked LockedOp.Add w r =
+    exchange_loop w [ fields 0x8B00_0000 3 1 r ] 1 ++ copy_register r 1
+locked LockedOp.CompareSwap w r =
+    zero_extended 3 (number_of Rax) w
+    ++ acquire_exclusive w 1 16
+    ++ words [ fields 0xEB00_0000 31 1 3, 0x5400_0061 ]  -- cmp x1, x3; b.ne past the loop
+    ++ release_exclusive w 2 r 16
+    ++ retry 4
+    ++ copy_register (number_of Rax) 1
+
+-- An update by one instruction, which reads the old value in x1 and writes the new one to x3.
+unfoldable pub updating : Width → (instructions : List ℕ) (count : ℕ) → Register → (base : Register) → Code
+updating w instructions count r base =
+    add_offset 16 (number_of base) (pos 0)
+    ++ exchange_loop w instructions count
+    ++ copy_register (number_of r) 1
+
+-- ---- Every operation
+
+unfoldable pub emit : Instruction → Code
+emit (Mov r from) = move_from (number_of r) from
+emit (MovAbs r n) = given (ltb n (2 ^ 64)) (set_number (number_of r) n)
+emit (Lea r a) = add_offset (number_of r) (number_of a.base) a.offset
+emit (LeaWide r n) =
+    set_offset 17 n ++ word (fields 0x8B00_0000 (number_of r) (number_of r) 17)
+emit (Load r w a) = access 1 (number_of r) w (number_of a.base) a.offset
+emit (Store w a r) = access 0 (number_of r) w (number_of a.base) a.offset
+emit (ZeroExtend r w) = zero_extended (number_of r) (number_of r) w
+emit (SignExtend r w) = bit_field 0x9340_0000 (number_of r) (number_of r) 0 (last_bit w)
+emit (Alu op r from) = alu op (number_of r) from
+emit (Imul r from) = multiply (number_of r) from
+emit (Mul r) =
+    word (fields 0x9BC0_7C00 (number_of Rdx) (number_of Rax) (number_of r))
+    ++ word (fields 0x9B00_7C00 (number_of Rax) (number_of Rax) (number_of r))
+-- The high half of the dividend is zero wherever the backend divides.
+emit (Div r) =
+    word (fields 0x9AC0_0800 17 (number_of Rax) (number_of r))
+    ++ word (fields 0x9B00_8000 (number_of Rdx) 17 (number_of r) + 1024 * number_of Rax)
+    ++ copy_register (number_of Rax) 17
+emit (Shift way r) = word (fields (shift_opcode way) (number_of r) (number_of r) (number_of Rcx))
+emit (ShiftImm way r count) = shift_number way (number_of r) count
+emit (Set c r) = set_if (condition_code c) (number_of r)
+emit (Cmov c r from) =
+    word (fields 0x9A80_0000 (number_of r) (number_of from) (number_of r) + 0x1000 * condition_code c)
+emit (Bits op r from) = count_bits op (number_of r) (number_of from)
+emit (Locked op w a r) = add_offset 16 (number_of a.base) a.offset ++ locked op w (number_of r)
+-- Whatever is called first stores x30 where `Rsp` points.
+emit (CallIndirect r) =
+    copy_register 17 (number_of r)
+    ++ word (fields 0xD100_0000 (number_of Rsp) (number_of Rsp) 0 + 1024 * 8)
+    ++ word (0xD63F_0000 + 0x20 * 17)
+emit (JumpIndirect r) = word (0xD61F_0000 + 0x20 * number_of r)
+emit Ret = word 0xF840_85BE ++ word 0xD65F_03C0  -- ldr x30, [x13], #8; ret
+emit Ud2 = word 0xD420_0020
+emit Pause = word 0xD503_203F
+emit _ = invalid
+
+-- What a function does first, after `CallIndirect`: str x30, [x13]
+abbrev pub save_link : Code
+save_link = word 0xF900_01BE
+
+abbrev pub assemble : List Instruction → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest
+
+abbrev pub above : Register → (offset : ℕ) → Address
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub below : Register → (offset : ℕ) → Address
+below base offset = record { base = base; offset = negative offset }
+
+-- ---- Jumps, which count from their own end. A conditional one reaches 1 MiB, and others 128 MiB.
+
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance =
+    given (eqb (distance % 4) 0 && ltb distance (2 ^ 27 - 4)) (word (0x1400_0001 + distance / 4))
+
+unfoldable pub jump_if : Condition → (distance : ℕ) → Code
+jump_if condition distance =
+    given (eqb (distance % 4) 0 && ltb distance (2 ^ 20 - 4))
+      (word (0x5400_0020 + 0x20 * (distance / 4) + condition_code condition))
+
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (eqb (distance % 4) 0 && (ltb 4 distance && ltb distance (2 ^ 27)))
+      (word (0x1400_0000 + (2 ^ 26 + 1 - distance / 4)))
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 4

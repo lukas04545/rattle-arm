@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- System calls. MIR's are x86-64's: the arguments are in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`, and
+-- the flags and structs are x86-64's too. This translates them for AArch64's Linux. A call that it
+-- can't translate fails with ENOSYS, as an old kernel's would.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Bits32, Bits64, R10, R8, R9, Rax, Rdi, Rdx, Register, Rsi, Width
+from RattleLanguage.Options use bind
+from RattleMini.Code use
+    Code, bit_field, concat, copy_register, fields, nothing, number_of, scaled, set_number, size_of,
+    word, ◌++◌
+from RattleMini.Runtime.Numbers use renumber
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub data Argument : Type 0 where
+  in_register : Register → Argument
+  a_number : ℕ → Argument
+  open_flags : Register → Argument  -- O_DIRECT and its neighbors have other bits here
+  a_stack : Register → Argument  -- some kernels want it to be a multiple of 16
+
+pub record Route : Type 0 where
+  pub number : ℕ
+  pub arguments : List Argument
+  pub stat_buffer : Option Register  -- where a `struct stat` has to be rearranged
+
+abbrev pub to : ℕ → List Argument → Option Route
+to number arguments = some (record { number = number; arguments = arguments; stat_buffer = none })
+
+abbrev pub to_stat : ℕ → List Argument → Register → Option Route
+to_stat number arguments buffer =
+    some (record { number = number; arguments = arguments; stat_buffer = some buffer })
+
+-- AT_FDCWD, which is -100.
+abbrev pub here : Argument
+here = a_number (2 ^ 64 - 100)
+
+abbrev pub usual : List Argument
+usual =
+    [ in_register Rdi, in_register Rsi, in_register Rdx, in_register R10, in_register R8,
+      in_register R9 ]
+
+-- The calls that AArch64 lacks, or that take something else.
+abbrev pub specials : List (ℕ × Option Route)
+specials =
+    [ (2, to 56 [ here, in_register Rdi, open_flags Rsi, in_register Rdx ]),  -- open
+      (4, to_stat 79 [ here, in_register Rdi, in_register Rsi, a_number 0 ] Rsi),  -- stat
+      (5, to_stat 80 [ in_register Rdi, in_register Rsi ] Rsi),  -- fstat
+      (6, to_stat 79 [ here, in_register Rdi, in_register Rsi, a_number 0x100 ] Rsi),  -- lstat
+      (21, to 48 [ here, in_register Rdi, in_register Rsi ]),  -- access
+      (22, to 59 [ in_register Rdi, a_number 0 ]),  -- pipe
+      (56, to 220 [ in_register Rdi, a_stack Rsi, a_number 0, a_number 0, a_number 0 ]),  -- clone
+      (82, to 276 [ here, in_register Rdi, here, in_register Rsi, a_number 0 ]),  -- rename
+      (83, to 34 [ here, in_register Rdi, in_register Rsi ]),  -- mkdir
+      (84, to 35 [ here, in_register Rdi, a_number 0x200 ]),  -- rmdir
+      (86, to 37 [ here, in_register Rdi, here, in_register Rsi, a_number 0 ]),  -- link
+      (87, to 35 [ here, in_register Rdi, a_number 0 ]),  -- unlink
+      (88, to 36 [ in_register Rdi, here, in_register Rsi ]),  -- symlink
+      (89, to 78 [ here, in_register Rdi, in_register Rsi, in_register Rdx ]),  -- readlink
+      (90, to 53 [ here, in_register Rdi, in_register Rsi ]),  -- chmod
+      (92, to 54 [ here, in_register Rdi, in_register Rsi, in_register Rdx, a_number 0 ]),  -- chown
+      (94, to 54 [ here, in_register Rdi, in_register Rsi, in_register Rdx, a_number 0x100 ]),  -- lchown
+      (111, to 155 [ a_number 0 ]),  -- getpgrp
+      (133, to 33 [ here, in_register Rdi, in_register Rsi, in_register Rdx ]),  -- mknod
+      (253, to 26 [ a_number 0 ]),  -- inotify_init
+      (257, to 56 [ in_register Rdi, in_register Rsi, open_flags Rdx, in_register R10 ]),  -- openat
+      (262, to_stat 79 [ in_register Rdi, in_register Rsi, in_register Rdx, in_register R10 ] Rdx),  -- newfstatat
+      (284, to 19 [ in_register Rdi, a_number 0 ]),  -- eventfd
+      (293, to 59 [ in_register Rdi, open_flags Rsi ]) ]  -- pipe2
+
+abbrev pub find : List (ℕ × Option Route) → ℕ → Option Route
+find [] number = bind (renumber number) λ own. to own usual
+find (first ∷ rest) number = elim (eqb first.0 number) [
+  | true ↦ first.1
+  | false ↦ find rest number
+]
+
+abbrev pub special : ℕ → Option Route
+special = find specials
+
+-- Bits 14 and 15 change places with bits 16 and 17.
+abbrev pub translate_flags : (d s : ℕ) → Code
+translate_flags d s =
+    set_number 17 0x3_C000
+    ++ word (fields 0x8A20_0000 d s 17)  -- bic
+    ++ bit_field 0xD340_0000 16 s 16 17
+    ++ word (fields 0xAA00_0000 d d 16 + 0x400 * 14)
+    ++ bit_field 0xD340_0000 16 s 14 15
+    ++ word (fields 0xAA00_0000 d d 16 + 0x400 * 16)
+
+abbrev pub pass : (d : ℕ) → Argument → Code
+pass d (in_register r) = copy_register d (number_of r)
+pass d (a_number n) = set_number d n
+pass d (a_stack r) = word (fields 0x927C_EC00 d (number_of r) 0)  -- and #-16
+pass d (open_flags r) = translate_flags d (number_of r)
+
+abbrev pub pass_from : (d : ℕ) → List Argument → Code
+pass_from _ [] = nothing
+pass_from d (first ∷ rest) = pass d first ++ pass_from (suc d) rest
+
+abbrev pub read : (t : ℕ) → Width → (base index : ℕ) → Code
+read = scaled 1
+
+abbrev pub write : (t : ℕ) → Width → (base index : ℕ) → Code
+write = scaled 0
+
+-- From AArch64's `struct stat` to x86-64's. The size and the times are at the same offsets.
+abbrev pub rearrange : (base : ℕ) → Code
+rearrange base =
+    concat [ read 1 Bits32 base 4, read 2 Bits32 base 5, read 3 Bits32 base 6, read 4 Bits32 base 7,
+      read 5 Bits64 base 4, read 6 Bits32 base 14, write 2 Bits64 base 2, write 1 Bits32 base 6,
+      write 3 Bits32 base 7, write 4 Bits64 base 4, write 5 Bits64 base 5, write 6 Bits64 base 7,
+      write 31 Bits64 base 15, write 31 Bits64 base 16, write 31 Bits64 base 17 ]
+
+abbrev pub if_succeeded : Code → Code
+if_succeeded code = word (0xB500_0000 + 8 * (size_of code + 4)) ++ code  -- cbnz x0
+
+-- It keeps every register but `rax`. On x86-64, `rcx` and `r11` are lost too.
+unfoldable pub linux_call : (number : ℕ) → Code
+linux_call number = elim (special number) [
+  | none ↦ set_number (number_of Rax) (2 ^ 64 - 38)
+  | some it ↦
+      pass_from 0 it.arguments
+      ++ set_number 8 it.number
+      ++ word 0xD400_0001  -- svc #0
+      ++ copy_register (number_of Rax) 0
+      ++ elim it.stat_buffer [
+        | some buffer ↦ if_succeeded (rearrange (number_of buffer))
+        | none ↦ nothing
+      ]
+]

@@ -92,6 +92,7 @@ define Layout Hints Entries* < Layout
   awk '{ print NR * 7919 % 10007, $1 }' | sort -n | cut -d' ' -f2)
 list $listed | define Statics 'List ℕ'
 
+if [ "${target:-x86_64-linux}" = x86_64-linux ]; then
 # The theorem's other premise.
 printf '%s\n' 'from Build.Whole use value as Whole' 'from RattleLanguage.Target use x86_64' 'from std.Path use refl, ◌≡◌' \
   'pub value : Whole.declarations.target ≡ x86_64' 'value = refl' > src/Target.antt
@@ -102,6 +103,9 @@ grep -qx 'pub mod Target' src/Lib.antt || echo 'pub mod Target' >> src/Lib.antt
 cp "$here/Compiled.antt" src
 echo 'pub mod Compiled' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
+else
+  echo "no theorem covers the code for $target" >&2
+fi
 
 # The executable. The backend's theorem is about these pieces, in order, if each has a value.
 piece() {

@@ -1,0 +1,58 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A few system calls and threads, for programs without `std`, which takes stage 0 much longer to compile. Only a
+//! crate named like one of the library's may declare them, so list this one as `os`.
+
+#![dialect(Rust)]
+
+#[system_call = "read"]
+pub unsafe fn read(file: u32, bytes: *mut u8, size: usize) -> isize;
+
+#[system_call = "write"]
+pub unsafe fn write(file: u32, bytes: *const u8, size: usize) -> isize;
+
+#[system_call = "openat"]
+pub unsafe fn openat(directory: u32, path: *const u8, flags: u32, mode: u32) -> isize;
+
+#[system_call = "close"]
+pub unsafe fn close(file: u32) -> isize;
+
+/// Starts a thread, unless there is no memory for its stack. It ends when `entry` returns.
+#[intrinsic = "spawn"]
+pub unsafe fn spawn<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
+
+/// Sleeps while the word is `expected`, and may wake sooner.
+#[intrinsic = "wait"]
+pub unsafe fn wait(word: *const u32, expected: u32);
+
+#[intrinsic = "wake"]
+pub fn wake_all(word: *const u32);
+
+/// Writes all of it, or gives `false`.
+pub fn write_all(file: u32, bytes: &[u8]) -> bool {
+    let mut done = 0;
+    while done < bytes.len() {
+        let rest = &bytes[done..];
+        let count = unsafe { write(file, rest.as_ptr(), rest.len()) };
+        if count <= 0 {
+            return false;
+        }
+        done += count as usize;
+    }
+    true
+}
+
+/// Fills all of it, or gives `false`, as at the input's end.
+pub fn read_all(file: u32, bytes: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < bytes.len() {
+        let rest = &mut bytes[done..];
+        let count = unsafe { read(file, rest.as_mut_ptr(), rest.len()) };
+        if count <= 0 {
+            return false;
+        }
+        done += count as usize;
+    }
+    true
+}

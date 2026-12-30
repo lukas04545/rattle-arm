@@ -1,0 +1,18 @@
+[package]
+name = "rattle-android"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Packs native programs into Android apps, and installs them, without Java"
+publish = false
+
+[dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "0.10"
+getrandom = "0.2"
+
+[profile.release]
+strip = true
+
+# Not a part of the enclosing repository's workspaces.
+[workspace]
