@@ -130,6 +130,9 @@ int32_t AKeyEvent_getKeyCode(const AInputEvent *);
 int32_t AMotionEvent_getAction(const AInputEvent *);
 size_t AMotionEvent_getPointerCount(const AInputEvent *);
 int32_t AMotionEvent_getPointerId(const AInputEvent *, size_t);
+size_t AMotionEvent_getHistorySize(const AInputEvent *event);
+float AMotionEvent_getHistoricalX(const AInputEvent *event, size_t pointer_index, size_t history_index);
+float AMotionEvent_getHistoricalY(const AInputEvent *event, size_t pointer_index, size_t history_index);
 float AMotionEvent_getX(const AInputEvent *, size_t);
 float AMotionEvent_getY(const AInputEvent *, size_t);
 

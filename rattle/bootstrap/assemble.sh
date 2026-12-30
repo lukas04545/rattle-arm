@@ -47,8 +47,9 @@ grep '^stub' items | cut -d' ' -f6- > stubs || :
 echo "$(wc -l < stubs) functions aren't compiled, and overflow if they are called; $PWD/stubs lists them" >&2
 
 # Writes a module of entries for each batch, and the term for the hints.
-awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
-  function pages(size) { return (int(size / 4096) + 1) * 4096 }
+if [ "${target:-x86_64-linux}" = x86_64-linux ]; then page=4096; else page=16384; fi
+awk -v page=$page -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
+  function pages(size) { return (int(size / page) + 1) * page }
   function entries(low, high,   middle) {
     if (low > high) return "no_entries"
     middle = int((low + high) / 2)
@@ -78,8 +79,8 @@ awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
   function slot(size, align,   room) { room = int((size + align + 14) / 16) * 16; return room < 16 ? 16 : room }
   { section = $1 == "stub" ? "code" : $1; line[section, ++lines[section]] = $0; size[section] += slot($3, $4); pointers += 24 * $5 }
   END {
-    rodata = 4096 + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
-    bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + 4096
+    rodata = page + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
+    bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + page
     printf "record { sizes = record { pointers = %d; rodata = %d; text = %d; variables = %d; bss = %d; locals = %d };",
       pointers, size["constant"], size["code"], size["data"], size["zeros"], size["local"]
     printf " rodata = %s; text = %s;", lay("constant", rodata), lay("code", text)

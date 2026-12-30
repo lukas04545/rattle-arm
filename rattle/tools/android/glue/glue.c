@@ -281,8 +281,7 @@ static void send(App *app, uint32_t kind, int32_t a, int32_t b, int32_t c) {
 
 // ---- Input
 
-static void send_pointer(App *app, uint32_t kind, const AInputEvent *event, size_t index) {
-  float x = AMotionEvent_getX(event, index), y = AMotionEvent_getY(event, index);
+static void send_position(App *app, uint32_t kind, float x, float y, int32_t pointer) {
   // In the frame's own pixels, if there is one.
   pthread_mutex_lock(&app->lock);
   if (app->pixels && app->window_width > 0 && app->window_height > 0) {
@@ -290,7 +289,24 @@ static void send_pointer(App *app, uint32_t kind, const AInputEvent *event, size
     y = y * (float)app->height / (float)app->window_height;
   }
   pthread_mutex_unlock(&app->lock);
-  send(app, kind, (int32_t)x, (int32_t)y, AMotionEvent_getPointerId(event, index));
+  send(app, kind, (int32_t)x, (int32_t)y, pointer);
+}
+
+static void send_pointer(App *app, uint32_t kind, const AInputEvent *event, size_t index) {
+  send_position(app, kind, AMotionEvent_getX(event, index), AMotionEvent_getY(event, index),
+                AMotionEvent_getPointerId(event, index));
+}
+
+// Android puts the moves since the last frame of the screen in one event.
+static void send_moves(App *app, const AInputEvent *event) {
+  size_t pointers = AMotionEvent_getPointerCount(event), moves = AMotionEvent_getHistorySize(event);
+  for (size_t move = 0; move < moves; move++) {
+    for (size_t i = 0; i < pointers; i++) {
+      send_position(app, EVENT_MOVE, AMotionEvent_getHistoricalX(event, i, move),
+                    AMotionEvent_getHistoricalY(event, i, move), AMotionEvent_getPointerId(event, i));
+    }
+  }
+  for (size_t i = 0; i < pointers; i++) send_pointer(app, EVENT_MOVE, event, i);
 }
 
 static int on_motion(App *app, const AInputEvent *event) {
@@ -302,9 +318,7 @@ static int on_motion(App *app, const AInputEvent *event) {
     case 1:  // the last one goes up, or Android takes the gesture for itself
     case 3:
     case 6: send_pointer(app, EVENT_UP, event, index); return 1;
-    case 2:
-      for (size_t i = 0; i < AMotionEvent_getPointerCount(event); i++) send_pointer(app, EVENT_MOVE, event, i);
-      return 1;
+    case 2: send_moves(app, event); return 1;
   }
   return 0;
 }

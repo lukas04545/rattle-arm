@@ -29,9 +29,27 @@ A program makes x86-64's calls, and the assembler gives each one AArch64's numbe
 
 ## Limits
 
-- Pages of 4 KiB only. Some newer Android devices have pages of 16 KiB, where these programs won't start.
-- What [stage 0](../../reference/stage0/README.md) and [its backend](../BACKEND.md) leave out.
+- What [stage 0](../../reference/stage0/README.md) and [its backend](../BACKEND.md) leave out. This one also has square roots, rounding, `mul_add`, `is_nan` and casts between floats and integers, which the other lacks.
+- Android's emulator on an x86-64 computer translates ARM's code, and its translator doesn't start these programs. Compile for `x86_64-linux` there.
+
+A program works with pages of 4 KiB and of 16 KiB, which some newer Android devices have.
+
+## Programs without `std`
+
+[`system`](system/src/lib.rt) has a few system calls and threads. A program that uses only it and `core` compiles in about ten minutes on 4 cores, and in one or two when `WORK` has `core` already:
+
+```sh
+cat > crates <<END
+core library/core/src/lib.rt
+os bootstrap/arm64/system/src/lib.rt
+paint tools/android/examples/paint/src/main.rt os
+END
+```
+
+It has to be listed as `os`, since only a crate named like one of the library's may declare system calls. So it can't be used along with `std`.
 
 ## Tests
 
 `tests/check.sh` compiles one program with this backend and with rustc for x86-64, and compares what they print. The first runs in QEMU, or on a device if `RUN` is `rattle-android run`. It takes about ten minutes on 4 cores.
+
+The same program has also run on the kernels of Google's ARM64 images for Android 11 (4 KiB pages) and Android 15 (16 KiB pages), in QEMU. It hasn't run on a real device yet. QEMU on x86-64 also orders memory more strictly than ARM's processors may, so it can't show a missing barrier.

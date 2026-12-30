@@ -1,6 +1,6 @@
 # Android apps without Java
 
-`rattle-android` packs a native program into an Android app and installs it. Neither the app nor the tool has any Java in it, and building them needs no Android SDK or NDK. The program can be a Rattle one that is [compiled for AArch64](../../bootstrap/arm64/README.md), or any other static executable.
+`rattle-android` packs a native program into an Android app and installs it. Neither its apps nor the tool have any Java in them, and building them needs no Android SDK or NDK. The program can be a Rattle one that is [compiled for AArch64](../../bootstrap/arm64/README.md), or any other static executable.
 
 ```sh
 cargo build --release --target-dir build/android --manifest-path tools/android/Cargo.toml
@@ -18,7 +18,13 @@ build/android/release/rattle-android install --launch org.example.paint paint.ap
 | `run` | Runs a program on the device as adb's shell user, with this terminal's input and output and its exit status. The program needs no APK. |
 | `devices` | Lists what adb's server sees |
 
-`install` and the others talk to adb's server, so turn on USB debugging or wireless debugging. The `adb` program is native too, and is only needed to start that server. With `--here` they run on the device itself instead. Android lets only its shell user or root install that way, so this works in `adb shell` or a rooted terminal, and not in an ordinary terminal app.
+`install` and the others talk to adb's server, so turn on USB debugging or wireless debugging. The `adb` program is native too, and is only needed to start that server. With `--here` they run on the device itself instead. Android lets only its shell user or root install that way, so this works in `adb shell` or a rooted terminal, and not in an ordinary terminal app. For the device, build the tool as a static program and copy it there:
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --target aarch64-unknown-linux-musl \
+  --target-dir build/android --manifest-path tools/android/Cargo.toml
+```
 
 An update has to have the same signing key as the app that it replaces. `package` makes a key at `~/.android/rattle.key` if there is none, so back that file up.
 
@@ -52,4 +58,5 @@ The input ends when the app closes. If a program reads too slowly, events are dr
 - Android 7 (API 24) and later, with 64-bit ARM or x86-64.
 - An app has no icon of its own, no sound, no on-screen keyboard and no access to Android's Java interfaces, so it can't ask for permissions that a user has to grant. `--permission` is enough for ones like `android.permission.INTERNET`.
 - Android kills a process that makes a system call outside its list for apps. See also [what isn't translated](../../bootstrap/arm64/README.md#system-calls).
+- On an x86-64 emulator, pack a program for x86-64. Its translator for ARM doesn't start static programs reliably.
 - APKs have signature scheme v2 only. Google Play wants an app bundle, which this doesn't write.

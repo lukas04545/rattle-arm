@@ -18,11 +18,20 @@ cp -rs "$PWD/$from/src" $out.new/src
   ln -sfn "$PWD/$here/src/$module" "$out.new/src/$module"
 done
 
-# The ELF header differs only in the machine's number.
-header=$out.new/src/Linker/Header.antt
-sed 's/\[ 3, 62 \]  -- position-independent, for x86-64/[ 3, 183 ]  -- position-independent, for AArch64/' \
-  $from/src/Linker/Header.antt > $out.new/header && mv $out.new/header $header
-grep -q '\[ 3, 183 \]' $header || { echo "error: $from's ELF header has changed" >&2; exit 1; }
+# adapt MODULE COUNT SCRIPT: writes a module with changes by sed, which have to be on so many lines.
+adapt() {
+  sed "$3" "$from/src/$1" > $out.new/module
+  [ "$(diff "$from/src/$1" $out.new/module | grep -c '^>')" = "$2" ] ||
+    { echo "error: $from/src/$1 isn't as this script expects" >&2; exit 1; }
+  mv $out.new/module "$out.new/src/$1"
+}
+
+# The ELF header has another machine's number. Sections start at multiples of 16 KiB, since some kernels
+# have pages of that size. A local's alignment stays, and ../assemble.sh lays out the same sections.
+adapt Linker/Header.antt 5 's/\[ 3, 62 \]  -- position-independent, for x86-64/[ 3, 183 ]  -- position-independent, for AArch64/
+  s/\b4096\b/16384/'
+adapt Linker/Directory.antt 5 '/LocalsAlign/! s/\b4096\b/16384/g'
+adapt Linker.antt 1 's/8 \* 4096/8 * 16384/'
 
 sed 's|"\.\./\.\./|"../../../|' $from/antt-project.json > $out.new/antt-project.json
 
