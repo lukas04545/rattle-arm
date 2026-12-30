@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-// The few declarations of Android's NDK and C library that glue.c uses, so that Clang alone can build it.
+// The few declarations of Android's NDK and C library that the C files here use, so that Clang alone can build it.
 // These are stable parts of Android's ABI.
 
 #pragma once
@@ -11,6 +11,7 @@ typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef long long int64_t;
+typedef unsigned long uint64_t;
 typedef __SIZE_TYPE__ size_t;
 typedef long ssize_t;
 #define NULL ((void *)0)
@@ -41,6 +42,24 @@ int kill(int, int);
 int waitpid(int, int *, int);
 int prctl(int, ...);
 int chdir(const char *);
+int access(const char *, int);
+int open(const char *, int, ...);
+int ioctl(int, unsigned long, ...);
+struct pollfd { int fd; short events, revents; };
+int poll(struct pollfd *, unsigned long, int);
+int setgroups(size_t, const uint32_t *);
+int setgid(uint32_t);
+int setuid(uint32_t);
+uint32_t getuid(void);
+int setsid(void);
+void (*signal(int, void (*)(int)))(int);
+int atoi(const char *);
+int strcmp(const char *, const char *);
+void *calloc(size_t, size_t);
+void __libc_init(void *, void (*)(void), int (*)(int, char **, char **), const void *) __attribute__((noreturn));
+void *dlopen(const char *, int);
+void *dlsym(void *, const char *);
+const char *dlerror(void);
 int fcntl(int, int, ...);
 void _exit(int) __attribute__((noreturn));
 ssize_t read(int, void *, size_t);
@@ -57,7 +76,16 @@ extern char **environ;
 #define O_CLOEXEC 02000000
 #define O_NONBLOCK 04000
 #define F_SETFL 4
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+#define RTLD_NOW 2
+#define POLLIN 1
+#define POLLERR 8
+#define POLLHUP 16
 #define SIGKILL 9
+#define SIGPIPE 13
+#define SIG_IGN ((void (*)(int))1)
 #define PR_SET_PDEATHSIG 1
 
 // ---- liblog
@@ -118,6 +146,13 @@ int32_t ANativeWindow_getHeight(ANativeWindow *);
 int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *, int32_t width, int32_t height, int32_t format);
 int32_t ANativeWindow_lock(ANativeWindow *, ANativeWindow_Buffer *, ARect *);
 int32_t ANativeWindow_unlockAndPost(ANativeWindow *);
+typedef struct ASurfaceTransaction ASurfaceTransaction;
+ASurfaceTransaction *ASurfaceTransaction_create(void);
+void ASurfaceTransaction_delete(ASurfaceTransaction *);
+void ASurfaceTransaction_apply(ASurfaceTransaction *);
+void ASurfaceTransaction_reparent(ASurfaceTransaction *, void *control, void *parent);
+void ASurfaceTransaction_setVisibility(ASurfaceTransaction *, void *control, signed char);
+void ASurfaceTransaction_setZOrder(ASurfaceTransaction *, void *control, int32_t);
 ALooper *ALooper_forThread(void);
 void AInputQueue_attachLooper(AInputQueue *, ALooper *, int ident, int (*)(int, int, void *), void *);
 void AInputQueue_detachLooper(AInputQueue *);

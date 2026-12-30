@@ -152,17 +152,23 @@ impl Device {
         if &status == b"OKAY" { Ok(()) } else { Err(format!("{to}: {}", String::from_utf8_lossy(&message))) }
     }
 
-    /// Runs a program with this one's input and output, and gives its exit status.
-    pub fn run(&self, program: &[u8], arguments: &[String]) -> Result<u8, String> {
+    /// Runs a program with this one's input and output, or in the runtime of glue/screen.c if that is given.
+    /// Gives its exit status.
+    pub fn run(&self, program: &[u8], runtime: Option<&[u8]>, arguments: &[String]) -> Result<u8, String> {
         let Device::Adb(serial) = self else {
             return Err("a program that is on the device already can be run without this tool".into());
         };
         let path = format!("/data/local/tmp/rattle-{}", std::process::id());
+        let screen = format!("{path}-screen");
         self.push(program, &path)?;
+        if let Some(bytes) = runtime {
+            self.push(bytes, &screen)?;
+        }
         let words: String = arguments.iter().map(|it| format!(" {}", quoted(it))).collect();
-        let result = run_there(serial, &format!("{path}{words}; status=$?; rm -f {path}; exit $status"));
+        let start = if runtime.is_some() { format!("{screen} {path}") } else { format!("{path}{words}") };
+        let result = run_there(serial, &format!("trap 'rm -f {path} {screen}' EXIT; trap 'exit 129' HUP; {start}"));
         if result.is_err() {
-            let _ = self.output(&format!("rm -f {path}"), &[]);
+            let _ = self.output(&format!("rm -f {path} {screen}"), &[]);
         }
         result
     }

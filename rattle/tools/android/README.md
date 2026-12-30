@@ -15,7 +15,7 @@ build/android/release/rattle-android install --launch org.example.paint paint.ap
 | `package` | Writes a signed APK. `--help` lists its options. |
 | `install` | Installs or updates any APK, not only this tool's |
 | `uninstall`, `launch` | Take an app's id |
-| `run` | Runs a program on the device as adb's shell user, with this terminal's input and output and its exit status. The program needs no APK. |
+| `run` | Runs a program on the device as adb's shell user, with this terminal's input and output and its exit status. The program needs no APK. With `--screen` it gets the device's screen instead, [without Java](#without-androids-java). |
 | `devices` | Lists what adb's server sees |
 
 `install` and the others talk to adb's server, so turn on USB debugging or wireless debugging. The `adb` program is native too, and is only needed to start that server. With `--here` they run on the device itself instead. Android lets only its shell user or root install that way, so this works in `adb shell` or a rooted terminal, and not in an ordinary terminal app. For the device, build the tool as a static program and copy it there:
@@ -53,6 +53,20 @@ Such a program reads events from its standard input. Each has 16 bytes: a kind a
 
 The input ends when the app closes. If a program reads too slowly, events are dropped. When it ends, so does the app. [examples/paint](examples/paint/src/main.rt) is a whole program.
 
+## Without Android's Java
+
+The files above have no Java, but Android starts every app in a process that has its Java runtime, and gives it a window through a Java class. [glue/screen.c](glue/screen.c) is a runtime that uses neither. It gets its surface straight from Android's compositor and its touches from the kernel, both of which are native. It isn't an app to Android, so it needs special rights:
+
+- **As an app, on a rooted phone:** `package --root` makes one. Its icon opens an ordinary app process, which asks for root with `su`, starts the runtime and ends. From then on no process of the app has Java in it. The runtime is root, but the program runs as the app's own user, in the app's data folder. Without root the app only says that it needs it.
+- **From a computer, without root:** `run --screen PROGRAM` starts the runtime as adb's shell user. It ends with the command.
+
+Programs are the same for both, and can show text or frames. What differs from an ordinary app:
+
+- The program covers the whole screen, with the status bar. It closes with the Back key, the power key, a swipe in from the left or right edge, or one up from the bottom edge. Android's own gestures don't work meanwhile, and calls or alarms are hidden behind it. If the touch screen seems stuck, press the power key.
+- There are no pause events (7 and 8), and the screen doesn't turn off by itself.
+- Installing and opening the app still go through Android's package and activity managers, which are Java in processes of their own.
+- The compositor has no public interface for this. The runtime uses private C++ functions, found by name when it starts. Google's images of Android 11 to 16 all have them. Another version or a phone maker's changes may break it. It then says what is missing.
+
 ## Limits
 
 - Android 7 (API 24) and later, with 64-bit ARM or x86-64.
@@ -70,6 +84,8 @@ The input ends when the app closes. If a program reads too slowly, events are dr
 | 16 | ARM64 | Install, update, refusal of an update with another key, launch, touch, Back, uninstall, `run`, and install with `--here` as the shell user |
 | 16 | x86-64 | Install, launch, touch |
 | 11 | x86-64 | All of what is listed for ARM64 |
+
+The [runtime without Java](#without-androids-java) has only been tried on Android 16 for x86-64: as adb's shell user, and from an app's icon with a stand-in for `su` and SELinux set to permissive. Drawing, touch, a new display size, the edge swipe and the power key worked. A turned screen, ARM64 and a real Magisk or KernelSU are untested.
 
 Android 16 was Google's `aosp_atd` image, which has 4 KiB pages. No app has run on a real device yet, nor on a whole Android with 16 KiB pages.
 

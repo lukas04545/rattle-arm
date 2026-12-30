@@ -19,14 +19,18 @@ rattle-android package --id ORG.EXAMPLE.APP [OPTION..] --output APP.apk PROGRAM
     --version-code N        has to rise with each update, by default 1
     --version-name TEXT     by default 1.0
     --permission NAME       such as android.permission.INTERNET, and can be repeated
+    --root                  runs the program without Java, on a rooted phone
     --debuggable            lets debuggers attach
     --glue FOLDER           what glue/build.sh wrote, by default the folder `glue` beside this tool
     --key FILE              by default ~/.android/rattle.key, which is made if it is missing
 rattle-android install [DEVICE] [--launch ID] APP.apk
 rattle-android uninstall [DEVICE] ID
 rattle-android launch [DEVICE] ID
-rattle-android run [DEVICE] PROGRAM [ARGUMENT..]
+rattle-android run [DEVICE] [--screen] PROGRAM [ARGUMENT..]
 rattle-android devices
+
+    --screen                shows the program on the device's screen, without Java
+    --glue FOLDER           as above
 
 DEVICE is `--serial NUMBER` if adb knows several, or `--here` on the device itself.";
 
@@ -51,6 +55,14 @@ impl Arguments {
         }
         self.rest.remove(index);
         Ok(Some(self.rest.remove(index)))
+    }
+
+    /// The folder of what glue/build.sh wrote.
+    fn glue(&mut self) -> Result<PathBuf, String> {
+        match self.option("--glue")? {
+            Some(path) => Ok(path.into()),
+            None => Ok(std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("glue")),
+        }
     }
 
     fn device(&mut self) -> Result<Device, String> {
@@ -103,10 +115,8 @@ fn package(mut arguments: Arguments) -> Result<(), String> {
     };
     let version_name = arguments.option("--version-name")?.unwrap_or("1.0".into());
     let is_debuggable = arguments.flag("--debuggable");
-    let glue = match arguments.option("--glue")? {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("glue"),
-    };
+    let is_root = arguments.flag("--root");
+    let glue = arguments.glue()?;
     let key = match arguments.option("--key")? {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(std::env::var("HOME").map_err(|_| "HOME isn't set, so --key is needed")?)
@@ -131,11 +141,15 @@ fn package(mut arguments: Arguments) -> Result<(), String> {
 
     // Android unpacks only files that are named like libraries, so the program is named like one.
     let entry = |name: &str, bytes| zip::Entry { name: name.into(), bytes };
-    let parts = zip::write(&[
+    let mut entries = vec![
         entry("AndroidManifest.xml", manifest.encode()),
         entry(&format!("lib/{abi}/libmain.so"), glue_bytes),
         entry(&format!("lib/{abi}/libprogram.so"), program_bytes),
-    ]);
+    ];
+    if is_root {
+        entries.push(entry(&format!("lib/{abi}/libscreen.so"), read(glue.join(abi).join("libscreen.so"))?));
+    }
+    let parts = zip::write(&entries);
     let signed = sign::sign(parts, &sign::key_from(&key)?);
     std::fs::write(&output, &signed).map_err(|error| format!("{output}: {error}"))?;
     println!("{output}: {}, {} KiB", manifest.id, signed.len().div_ceil(1024));
@@ -202,17 +216,25 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             // What follows the program is its own.
-            let device = match arguments.rest.first().map(String::as_str) {
-                Some("--serial" | "--here") => arguments.device()?,
-                _ => Device::Adb(None),
-            };
+            let mut own = Arguments { rest: Vec::new() };
+            while let Some("--serial" | "--here" | "--screen" | "--glue") = arguments.rest.first().map(String::as_str) {
+                let has_value = matches!(arguments.rest[0].as_str(), "--serial" | "--glue");
+                own.rest.extend(arguments.rest.drain(..(1 + usize::from(has_value)).min(arguments.rest.len())));
+            }
+            let device = own.device()?;
+            let is_on_screen = own.flag("--screen");
+            let glue = own.glue()?;
             if arguments.rest.is_empty() {
                 return Err("expected a program".into());
             }
             let program = arguments.rest.remove(0);
             let bytes = read(&program)?;
-            abi_of(&program, &bytes)?;
-            return device.run(&bytes, &arguments.rest).map(ExitCode::from);
+            let abi = abi_of(&program, &bytes)?;
+            if is_on_screen && !arguments.rest.is_empty() {
+                return Err("a program on the screen takes no arguments".into());
+            }
+            let runtime = is_on_screen.then(|| read(glue.join(abi).join("libscreen.so"))).transpose()?;
+            return device.run(&bytes, runtime.as_deref(), &arguments.rest).map(ExitCode::from);
         }
         "devices" => print!("{}", device::list()?),
         "--help" | "help" => println!("{USAGE}"),
