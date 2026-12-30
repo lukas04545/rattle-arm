@@ -2,44 +2,76 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# build.sh FOLDER: builds ABI/libmain.so and ABI/libscreen.so there for Android's two 64-bit ABIs, with Clang
-# and LLD and without the NDK. The second is an executable. It is named like a library because Android only
-# unpacks files from an app that are.
+# build.sh FOLDER: builds ABI/libmain.so and ABI/libscreen.so there for Android's two 64-bit ABIs. The second is an
+# executable. It is named like a library because Android only unpacks files from an app that are.
 #
-# Android's libraries are only named here. The linker needs files with their symbols, so this makes empty
-# ones, from the declarations in android.h that the C files use.
+# Stage 0 compiles the Rattle program in src/, which is the same in both files. Clang assembles start-*.S, and LLD joins
+# the two. ANTT is an antt, and WORK a folder to keep stage 0's steps in, for an interrupted build to go on from. It
+# has to be a new one after a change to the source. The NDK isn't needed: Android's libraries are only named here.
 
 set -euo pipefail
 output=$(realpath -m "${1:?no folder is given}")
-cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
+steps=$(realpath -m "${WORK:-$work/steps}")
+ANTT=$(realpath "${ANTT:?has to name an antt}")
+export ANTT
+cd "$(dirname "$0")"
+
+cat > "$work/crates" <<END
+core $PWD/../../../library/core/src/lib.rt
+os $PWD/../../../bootstrap/arm64/system/src/lib.rt
+glue $PWD/src/main.rt os
+END
+echo '{ global: ANativeActivity_onCreate; local: *; };' > "$work/exports"
 
 build() {
-  "${CLANG:-clang}" --target=$machine-linux-android24 -fuse-ld=lld -nostdlib -fPIC -O2 \
-    -fvisibility=hidden -ffreestanding -Wall -Wextra -Werror -Wno-incompatible-library-redeclaration "$@"
+  "${CLANG:-clang}" --target=$machine-linux-android24 -nostdlib -fPIC -Wno-unused-command-line-argument -fuse-ld=lld "$@"
 }
 
-# stub LIBRARY PATTERN: a library with the functions of android.h whose names match.
+# stub LIBRARY FUNCTION...: a library with these functions, for the linker. The rest is found by name later.
 stub() {
-  grep -oE "\b($2)\(" android.h | tr -d '(' | sort -u |
-    sed 's/.*/__attribute__((visibility("default"))) void &(void) {}/' > "$work/$1.c"
-  [ "$1" != c ] || echo '__attribute__((visibility("default"))) char **environ;' >> "$work/$1.c"
-  build -shared -w -Wl,-soname,lib$1.so -o "$work/lib$1.so" "$work/$1.c"
+  local library=$1 name
+  shift
+  for name; do printf '.globl %s\n.type %s, %%function\n%s: .byte 0\n' "$name" "$name" "$name"; done > "$work/$library.s"
+  build -shared -Wl,-soname,lib$library.so -o "$work/lib$library.so" "$work/$library.s"
 }
+
+# number LINE COLUMN: a field of the program's three segments
+number() { echo $(($(readelf -lW "$work/program" | awk -v line="$1" -v column="$2" '$1 == "LOAD" && ++n == line { print $column }'))); }
 
 for abi in arm64-v8a x86_64; do
   if [ $abi = x86_64 ]; then machine=x86_64; else machine=aarch64; fi
   mkdir -p "$output/$abi"
-  stub android 'A[A-Z][A-Za-z]*_[A-Za-z]+'
-  stub log '__android_log_write'
-  stub dl 'dl(addr|open|sym|error)'
-  stub c 'pthread_[a-z_]+|pipe2|dup2|close|fork|execve|kill|waitpid|prctl|chdir|fcntl|access|open|ioctl|poll|set[a-z]+|getuid|signal|atoi|strcmp|calloc|__libc_init|_exit|read|write|malloc|free|mem[a-z]+|strlen|snprintf'
+  WORK=$steps ../../../reference/stage0/stage0.sh --unproved --target $machine-linux "$work/crates" "$work/program"
+
+  code=$(number 2 3) data=$(number 3 3) size=$(number 3 5) all=$(number 3 6)
+  entry=$(($(readelf -hW "$work/program" | awk '/Entry point/ { print $4 }')))
+  cat > "$work/image.s" <<END
+  .section .rattle.constants, "a"
+  .incbin "$work/program", 0, $(number 1 5)
+  .section .rattle.code, "ax"
+  .incbin "$work/program", $code, $(number 2 5)
+  .section .rattle.data, "aw"
+  .incbin "$work/program", $data, $size
+  .section .rattle.zeros, "aw", %nobits
+  .zero $((all - size))
+END
+  stub android ANativeActivity_finish
+  stub log __android_log_write
+  stub dl dlsym
+  stub c calloc pipe2 read write pthread_attr_init pthread_attr_setstacksize pthread_attr_setdetachstate pthread_create \
+    __libc_init
 
   # 16 KiB pages also work on a device with 4 KiB ones.
   link() {
-    build -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -Wl,--hash-style=both "$@" -L"$work" -landroid -llog -ldl -lc
+    local is_library=$1
+    shift
+    build -DIS_LIBRARY=$is_library -DRATTLE_ENTRY=$entry -c -o "$work/start.o" start-$machine.S
+    build -Wl,-z,max-page-size=16384 -Wl,-z,norelro -Wl,--no-undefined -Wl,--no-as-needed -Wl,-s -Wl,--hash-style=both \
+      -Wl,--defsym,RATTLE_CODE=$code -Wl,--defsym,RATTLE_DATA=$data -Wl,-T,image.ld "$@" "$work/start.o" "$work/image.s" \
+      -L"$work" -landroid -llog -ldl -lc
   }
-  link -shared -Wl,-soname,libmain.so -o "$output/$abi/libmain.so" glue.c
-  link -pie -Wl,-dynamic-linker,/system/bin/linker64 -o "$output/$abi/libscreen.so" screen.c
+  link 1 -shared -Wl,-soname,libmain.so "-Wl,--version-script,$work/exports" -o "$output/$abi/libmain.so"
+  link 0 -pie -Wl,-dynamic-linker,/system/bin/linker64 -o "$output/$abi/libscreen.so"
 done

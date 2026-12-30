@@ -1,10 +1,10 @@
 # Android apps without Java
 
-`rattle-android` packs a native program into an Android app and installs it. Neither its apps nor the tool have any Java in them, and building them needs no Android SDK or NDK. The program can be a Rattle one that is [compiled for AArch64](../../bootstrap/arm64/README.md), or any other static executable.
+`rattle-android` packs a native program into an Android app and installs it. The part of the app that talks to Android is [a Rattle program](#the-glue) too. Neither its apps nor the tool have any Java in them, and building them needs no Android SDK or NDK. The program can be a Rattle one that is [compiled for AArch64](../../bootstrap/arm64/README.md), or any other static executable.
 
 ```sh
 cargo build --release --target-dir build/android --manifest-path tools/android/Cargo.toml
-tools/android/glue/build.sh build/android/release/glue   # needs Clang and LLD
+ANTT=build/cargo/release/antt tools/android/glue/build.sh build/android/release/glue   # about ten minutes
 
 build/android/release/rattle-android package --id org.example.paint --name Paint --output paint.apk ./paint
 build/android/release/rattle-android install --launch org.example.paint paint.apk
@@ -30,7 +30,7 @@ An update has to have the same signing key as the app that it replaces. `package
 
 ## How an app runs
 
-The APK has a manifest, `libmain.so` and the program, named `libprogram.so` because Android only unpacks files that are named like libraries. Android's own `NativeActivity` loads `libmain.so`, which is [the glue](glue/glue.c). It starts the program as a process with pipes, in the app's data folder, and shows what it writes. Its standard error goes to Android's log with the tag `rattle`. The process ends with the app.
+The APK has a manifest, `libmain.so` and the program, named `libprogram.so` because Android only unpacks files that are named like libraries. Android's own `NativeActivity` loads `libmain.so`, which is [the glue](#the-glue). It starts the program as a process with pipes, in the app's data folder, and shows what it writes. Its standard error goes to Android's log with the tag `rattle`. The process ends with the app.
 
 **Text.** Whatever a program prints is shown in a small ASCII font, and stays when it ends.
 
@@ -55,7 +55,7 @@ The input ends when the app closes. If a program reads too slowly, events are dr
 
 ## Without Android's Java
 
-The files above have no Java, but Android starts every app in a process that has its Java runtime, and gives it a window through a Java class. [glue/screen.c](glue/screen.c) is a runtime that uses neither. It gets its surface straight from Android's compositor and its touches from the kernel, both of which are native. It isn't an app to Android, so it needs special rights:
+The files above have no Java, but Android starts every app in a process that has its Java runtime, and gives it a window through a Java class. [glue/src/screen.rt](glue/src/screen.rt) is a runtime that uses neither. It gets its surface straight from Android's compositor and its touches from the kernel, both of which are native. It isn't an app to Android, so it needs special rights:
 
 - **As an app, on a rooted phone:** `package --root` makes one. Its icon opens an ordinary app process, which asks for root with `su`, starts the runtime and ends. From then on no process of the app has Java in it. The runtime is root, but the program runs as the app's own user, in the app's data folder. Without root the app only says that it needs it.
 - **From a computer, without root:** `run --screen PROGRAM` starts the runtime as adb's shell user. It ends with the command.
@@ -63,9 +63,21 @@ The files above have no Java, but Android starts every app in a process that has
 Programs are the same for both, and can show text or frames. What differs from an ordinary app:
 
 - The program covers the whole screen, with the status bar. It closes with the Back key, the power key, a swipe in from the left or right edge, or one up from the bottom edge. Android's own gestures don't work meanwhile, and calls or alarms are hidden behind it. If the touch screen seems stuck, press the power key.
+- Android doesn't see the touches meanwhile, and the kernel only tells it what changes. If its first touch afterwards starts at the very x or y where the last one here ended, Android puts that one point in the wrong place.
 - There are no pause events (7 and 8), and the screen doesn't turn off by itself.
 - Installing and opening the app still go through Android's package and activity managers, which are Java in processes of their own.
 - The compositor has no public interface for this. The runtime uses private C++ functions, found by name when it starts. Google's images of Android 11 to 16 all have them. Another version or a phone maker's changes may break it. It then says what is missing.
+
+## The glue
+
+`libmain.so` and `libscreen.so` are one Rattle program, [glue/src](glue/src/main.rt), which stage 0 compiles without a proof. [glue/build.sh](glue/build.sh) puts the finished executable into both files with its layout as it was, so the code runs from where Android loads it. It needs Clang, LLD and an `antt` ([building one](../../README.md#building-from-source)).
+
+Some of it can't be Rattle, which has no assembly, and whose stage 0 can't call or be called by C. [glue/start-aarch64.S](glue/start-aarch64.S) and [glue/start-x86_64.S](glue/start-x86_64.S) do that in assembly:
+
+- They have the function that `NativeActivity` calls. It starts the Rattle program on a thread of its own, and passes on the activity's callbacks through a pipe.
+- They call one C function by its address, with arguments that Rattle gives. Rattle looks each of Android's functions up by name.
+
+Between a `fork` and an `exec`, the glue may only use functions that it looked up before. The lookup takes a lock, and another thread may have held that at the fork.
 
 ## Limits
 
@@ -92,6 +104,8 @@ The [runtime without Java](#without-androids-java):
 | 16 | ARM64 | Drawing, touch and closing by a swipe, from an app's icon. Drawing and touch as adb's shell user, with SELinux enforcing |
 | 16 | x86-64 | The same, and the power key, text, a new display size, a longer time than the screen's timeout, and an app without root |
 | 11 | x86-64 | Drawing, touch and turning the screen, as adb's shell user |
+
+The rows about drawing, touch, Back and the runtime were all tried with the glue in Rattle.
 
 For the icon, a stand-in took the place of `su`, with SELinux permissive. Magisk and KernelSU are untested.
 

@@ -152,7 +152,7 @@ impl Device {
         if &status == b"OKAY" { Ok(()) } else { Err(format!("{to}: {}", String::from_utf8_lossy(&message))) }
     }
 
-    /// Runs a program with this one's input and output, or in the runtime of glue/screen.c if that is given.
+    /// Runs a program with this one's input and output, or in the runtime of glue/src/screen.rt if that is given.
     /// Gives its exit status.
     pub fn run(&self, program: &[u8], runtime: Option<&[u8]>, arguments: &[String]) -> Result<u8, String> {
         let Device::Adb(serial) = self else {
