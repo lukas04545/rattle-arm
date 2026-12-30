@@ -1,0 +1,475 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Starts a command-line program as a process of its own, with pipes for its standard input and output, and
+//! shows what it writes. ../../README.md describes the two formats, text and frames, and the events that a
+//! program with frames reads. activity.rt and screen.rt each give it a window and input.
+
+use crate::c::{C, LOG_ERROR, LOG_INFO, int, word_at};
+use crate::line::Line;
+use crate::view::View;
+
+pub const SIZE: u32 = 1;
+pub const DOWN: u32 = 2;
+pub const MOVE: u32 = 3;
+pub const UP: u32 = 4;
+pub const KEY_DOWN: u32 = 5;
+pub const KEY_UP: u32 = 6;
+pub const PAUSE: u32 = 7;
+pub const RESUME: u32 = 8;
+
+/// What `wait` gives, besides the numbers of what else is watched.
+pub const OUTPUT: i32 = 1;
+pub const ERRORS: i32 = 2;
+
+/// What screen.rt says to activity.rt once it has the screen.
+pub const READY: &[u8] = b"\x01RATTLE-READY\n";
+
+const MAGIC: [u8; 4] = *b"RTF1";
+const MAX_SIDE: u32 = 8192;
+const CHUNK: usize = 65536;
+
+// What the program's output is at.
+const BEGINNING: u32 = 0;
+const TEXT: u32 = 1;
+const HEADER: u32 = 2;
+const PIXELS: u32 = 3;
+const NEXT_MAGIC: u32 = 4;
+const ENDED: u32 = 5;
+const LEFT_ALONE: u32 = 6;
+
+pub struct Program {
+    pub c: C,
+    pub view: View,
+    looper: u64,
+
+    /// Whether it is the runtime's launcher, which may write READY, and whether it has.
+    pub is_launcher: bool,
+    pub is_ready: bool,
+    /// It has ended, and it had frames.
+    pub is_finished: bool,
+    /// 0 when it has ended.
+    pub child: i32,
+    pub status: u64,
+
+    input: i32,
+    output: i32,
+    errors: i32,
+    error: Line,
+    /// Those whose touches the program gets.
+    fingers: u32,
+
+    stage: u32,
+    has_frames: bool,
+    head: [u8; 8],
+    got: usize,
+    next: usize,
+    next_width: u32,
+    next_height: u32,
+    chunk: usize,
+}
+
+/// Whom a program runs as, where, and whether it has this process's standard error, and not Android's log.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// 0 stands for this process's own user.
+    pub user: u64,
+    /// A string for C, or 0.
+    pub folder: u64,
+    pub keeps_errors: bool,
+}
+
+fn number(bytes: &[u8; 8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+impl Program {
+    pub fn new(c: C) -> Program {
+        let chunk = c.allocate(CHUNK);
+        if chunk == 0 {
+            c.fail(b"there is no memory\0");
+        }
+        // 1: what `watch` watches needs no function to call.
+        let looper = c.call(b"ALooper_prepare\0", &[1]);
+        Program {
+            c,
+            view: View::new(c),
+            looper,
+            is_launcher: false,
+            is_ready: false,
+            is_finished: false,
+            child: 0,
+            status: 0,
+            input: -1,
+            output: -1,
+            errors: -1,
+            error: Line::new(),
+            fingers: 0,
+            stage: BEGINNING,
+            has_frames: false,
+            head: [0; 8],
+            got: 0,
+            next: 0,
+            next_width: 0,
+            next_height: 0,
+            chunk,
+        }
+    }
+
+    // ---- Waiting
+
+    pub fn looper(&self) -> u64 {
+        self.looper
+    }
+
+    /// Makes `wait` give this number when there is something to read, or with `events` as 0 only when the
+    /// other end is gone.
+    pub fn watch(&self, file: i32, number: i32, events: u64) {
+        let c = self.c;
+        c.call(b"ALooper_addFd\0", &[self.looper, file as u64, number as u64, events, 0, 0]);
+    }
+
+    pub fn forget(&self, file: i32) {
+        let c = self.c;
+        c.call(b"ALooper_removeFd\0", &[self.looper, file as u64]);
+    }
+
+    /// Waits for at most so many milliseconds, or forever if that is negative. Gives a number of what is
+    /// watched, or a negative one. It deals with the program's own output.
+    pub fn wait(&mut self, milliseconds: i32) -> i32 {
+        let c = self.c;
+        let is_ending = self.stage == ENDED && self.child > 0;
+        let time = if is_ending && (milliseconds < 0 || milliseconds > 20) { 20 } else { milliseconds };
+        let found = int(c.call(b"ALooper_pollOnce\0", &[time as u64, 0, 0, 0]));
+        if found == OUTPUT {
+            self.read_output();
+        }
+        if found == ERRORS {
+            self.read_errors();
+        }
+        if self.stage == ENDED && self.child > 0 {
+            self.look_for_end();
+        }
+        found
+    }
+
+    // ---- Output
+
+    fn read_output(&mut self) {
+        let c = self.c;
+        if self.stage == PIXELS {
+            let bytes = self.next_width as usize * self.next_height as usize * 4;
+            let count = c.read(self.output, self.next + self.got, bytes - self.got);
+            if count <= 0 {
+                self.end_output();
+                return;
+            }
+            self.got += count as usize;
+            if self.got == bytes {
+                let pixels = self.next;
+                self.next = 0;
+                self.view.show(pixels, self.next_width as i32, self.next_height as i32);
+                self.turn_to(NEXT_MAGIC);
+            }
+            return;
+        }
+        if self.stage == TEXT {
+            let count = c.read(self.output, self.chunk, CHUNK);
+            if count <= 0 {
+                self.end_output();
+                return;
+            }
+            let bytes = unsafe { core::slice::from_raw_parts(self.chunk as *const u8, count as usize) };
+            self.view.add(bytes);
+            self.view.draw();
+            return;
+        }
+        self.read_head();
+    }
+
+    fn turn_to(&mut self, stage: u32) {
+        self.stage = stage;
+        self.got = 0;
+    }
+
+    /// Reads what comes before a frame's pixels, or finds out that there are none.
+    fn read_head(&mut self) {
+        let c = self.c;
+        // The first four bytes are read one by one, so that text shows at once.
+        let wanted = if self.stage == HEADER { 8 - self.got } else { 1 };
+        let count = c.read(self.output, self.head.as_mut_ptr() as usize + self.got, wanted);
+        if count <= 0 {
+            if self.stage == BEGINNING {
+                let head = self.head;
+                self.view.add(&head[..self.got]);
+            }
+            self.end_output();
+            return;
+        }
+        let last = self.got;
+        self.got += count as usize;
+        if self.stage == HEADER {
+            if self.got == 8 {
+                self.begin_frame();
+            }
+            return;
+        }
+        // A program is of one kind, which its first four bytes tell.
+        if self.stage == BEGINNING && self.head[last] != MAGIC[last] {
+            self.begin_text();
+            return;
+        }
+        if self.got < 4 {
+            return;
+        }
+        if number(&self.head, 0) != u32::from_le_bytes(MAGIC) {
+            c.log(LOG_ERROR, b"a frame has no header\0");
+            self.end_output();
+            return;
+        }
+        self.has_frames = true;
+        self.turn_to(HEADER);
+    }
+
+    fn begin_text(&mut self) {
+        let head = self.head;
+        let got = self.got;
+        if self.is_launcher && got > 0 && head[0] == READY[0] {
+            self.is_ready = true;
+            self.forget(self.output);
+            self.turn_to(LEFT_ALONE);
+            return;
+        }
+        self.view.add(&head[..got]);
+        self.view.draw();
+        self.turn_to(TEXT);
+    }
+
+    fn begin_frame(&mut self) {
+        let c = self.c;
+        let width = number(&self.head, 0);
+        let height = number(&self.head, 4);
+        if width < 1 || height < 1 || width > MAX_SIDE || height > MAX_SIDE {
+            c.log(LOG_ERROR, b"a frame's size is out of range\0");
+            self.end_output();
+            return;
+        }
+        self.next = c.allocate(width as usize * height as usize * 4);
+        if self.next == 0 {
+            c.log(LOG_ERROR, b"there is no memory for a frame\0");
+            self.end_output();
+            return;
+        }
+        self.next_width = width;
+        self.next_height = height;
+        self.turn_to(PIXELS);
+    }
+
+    fn end_output(&mut self) {
+        self.forget(self.output);
+        self.c.close(self.output);
+        self.output = -1;
+        self.turn_to(ENDED);
+    }
+
+    fn look_for_end(&mut self) {
+        let c = self.c;
+        let mut raw = 0u32;
+        let to = &mut raw as *mut u32 as usize as u64;
+        // 1: WNOHANG
+        if int(c.call(b"waitpid\0", &[self.child as u64, to, 1])) == 0 {
+            return;
+        }
+        self.child = 0;
+        let code = (raw >> 8) & 255;
+        let signal = raw & 127;
+        self.status = if signal != 0 { 128 + signal as u64 } else { code as u64 };
+        let mut line = Line::new();
+        line.add(if signal != 0 { b"[stopped by signal ".as_slice() } else { b"[ended with status ".as_slice() });
+        line.add_number(if signal != 0 { signal } else { code });
+        line.push(b']');
+        self.read_errors();
+        c.log(if self.status != 0 { LOG_ERROR } else { LOG_INFO }, line.for_c());
+        if self.has_frames {
+            self.is_finished = true;
+            return;
+        }
+        // Text stays on the screen, to be read.
+        self.view.end_line();
+        self.view.add(line.text());
+        self.view.draw();
+    }
+
+    /// Copies the program's standard error to Android's log, a line at a time.
+    fn read_errors(&mut self) {
+        let c = self.c;
+        while self.errors >= 0 {
+            let mut bytes = [0u8; 256];
+            let count = c.read(self.errors, bytes.as_mut_ptr() as usize, 256);
+            if count < 0 {
+                return; // there is no more yet
+            }
+            if count == 0 {
+                self.forget(self.errors);
+                c.close(self.errors);
+                self.errors = -1;
+                self.end_error();
+                return;
+            }
+            for i in 0..count as usize {
+                if bytes[i] == b'\n' || self.error.is_full() {
+                    self.end_error();
+                }
+                if bytes[i] != b'\n' {
+                    self.error.push(bytes[i]);
+                }
+            }
+        }
+    }
+
+    fn end_error(&mut self) {
+        if !self.error.is_empty() {
+            self.c.log(LOG_ERROR, self.error.for_c());
+            self.error.clear();
+        }
+    }
+
+    // ---- Starting it
+
+    /// The arguments are strings for C and then a 0.
+    pub fn start(&mut self, arguments: &[u64], place: Place) -> bool {
+        let c = self.c;
+        let input = c.pipe();
+        let output = c.pipe();
+        let errors = c.pipe();
+        if input[0] < 0 || output[0] < 0 || errors[0] < 0 {
+            return false;
+        }
+        let child = int(c.call(b"fork\0", &[]));
+        if child < 0 {
+            return false;
+        }
+        if child == 0 {
+            become_program(c, arguments, place, [input[0], output[1], errors[1]]);
+        }
+        c.close(input[0]);
+        c.close(output[1]);
+        c.close(errors[1]);
+        self.child = child;
+        self.input = input[1];
+        self.output = output[0];
+        self.errors = errors[0];
+        // A program that reads no events must not make the app hang, so those that don't fit are dropped.
+        // 4 is F_SETFL, and 0x800 O_NONBLOCK.
+        c.call(b"fcntl\0", &[self.input as u64, 4, 0x800]);
+        c.call(b"fcntl\0", &[self.errors as u64, 4, 0x800]);
+        self.watch(self.output, OUTPUT, 1);
+        self.watch(self.errors, ERRORS, 1);
+        true
+    }
+
+    /// Ends the program, if it still runs, and gives whether it did.
+    pub fn stop(&mut self) -> bool {
+        let c = self.c;
+        let was_running = self.child > 0;
+        if was_running {
+            c.call(b"kill\0", &[self.child as u64, 9]);
+            c.call(b"waitpid\0", &[self.child as u64, 0, 0]);
+            self.child = 0;
+        }
+        self.read_errors();
+        for file in [self.input, self.output, self.errors] {
+            if file >= 0 {
+                self.forget(file);
+                c.close(file);
+            }
+        }
+        self.input = -1;
+        self.output = -1;
+        self.errors = -1;
+        self.stage = ENDED;
+        c.free(self.next);
+        c.free(self.chunk);
+        self.view.free();
+        was_running
+    }
+
+    // ---- Events
+
+    pub fn send(&self, kind: u32, x: i32, y: i32, z: i32) {
+        // A write this short is whole or not at all, and fails if the program is gone.
+        let event = [kind, x as u32, y as u32, z as u32];
+        if self.input >= 0 {
+            self.c.write(self.input, event.as_ptr() as usize, 16);
+        }
+    }
+
+    /// Positions are in the frame's own pixels. A touch that starts before the first frame has none, so the
+    /// program doesn't get any of it.
+    pub fn touch(&mut self, kind: u32, x: i64, y: i64, pointer: i32) {
+        let finger = 1u32 << (pointer as u32 & 31);
+        let mut to_x = 0;
+        let mut to_y = 0;
+        if self.view.pixels != 0 && self.view.window_width > 0 && self.view.window_height > 0 {
+            to_x = x * self.view.width as i64 / self.view.window_width as i64;
+            to_y = y * self.view.height as i64 / self.view.window_height as i64;
+            if kind == DOWN {
+                self.fingers = self.fingers | finger;
+            }
+        }
+        let is_known = self.fingers & finger != 0;
+        if kind == UP {
+            self.fingers = self.fingers & !finger;
+        }
+        if is_known {
+            self.send(kind, to_x as i32, to_y as i32, pointer);
+        }
+    }
+
+    pub fn set_window(&mut self, window: u64) {
+        self.view.set_window(window);
+        if window != 0 {
+            self.send(SIZE, self.view.window_width, self.view.window_height, 0);
+        }
+    }
+}
+
+/// What the new process does, which has only functions that are safe between a fork and an exec.
+fn become_program(c: C, arguments: &[u64], place: Place, files: [i32; 3]) {
+    let user = place.user;
+    if user != 0 {
+        let failed = c.call(b"setgroups\0", &[0, 0]) as u32 != 0
+            || c.call(b"setgid\0", &[user]) as u32 != 0
+            || c.call(b"setuid\0", &[user]) as u32 != 0;
+        if failed {
+            c.exit(125);
+        }
+    }
+    // PR_SET_PDEATHSIG, after setuid, which clears it.
+    c.call(b"prctl\0", &[1, 9]);
+    if place.folder != 0 {
+        c.call(b"chdir\0", &[place.folder]);
+    }
+    for i in 0..3 {
+        if i < 2 || !place.keeps_errors {
+            if (c.call(b"dup2\0", &[files[i] as u64, i as u64]) as u32 as i32) < 0 {
+                c.exit(126);
+            }
+        }
+    }
+    set_blocked(c, 0);
+    let environment = unsafe { word_at(c.need(0, b"environ\0")) };
+    c.call(b"execve\0", &[arguments[0], address_of_words(arguments), environment]);
+    c.exit(127);
+}
+
+fn address_of_words(words: &[u64]) -> u64 {
+    words.as_ptr() as usize as u64
+}
+
+/// Sets which signals wait. The program's own code keeps nothing where a handler could find its stack, so
+/// it blocks those that come from outside.
+pub fn set_blocked(c: C, signals: u64) {
+    let set = [signals];
+    c.call(b"pthread_sigmask\0", &[2, address_of_words(&set), 0]);
+}

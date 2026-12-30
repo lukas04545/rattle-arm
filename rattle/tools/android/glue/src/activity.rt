@@ -1,0 +1,300 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! libmain.so: runs a program as an Android app, with no Java of its own. Android's NativeActivity loads this
+//! library. ../start-aarch64.S runs it on a thread of its own, and tells it of each of the activity's
+//! callbacks through a pipe. Android waits for an answer to each.
+
+use crate::c::{C, LOG_ERROR, byte_at, half_at, int, set_word, text, word_at};
+use crate::line::Line;
+use crate::program::{DOWN, KEY_DOWN, KEY_UP, MOVE, PAUSE, Place, Program, RESUME, UP, set_blocked};
+
+// What `Program::wait` gives.
+const CALLBACK: i32 = 3;
+const INPUT: i32 = 4;
+
+// The callbacks' numbers.
+const WINDOW: u64 = 1;
+const WINDOW_LOST: u64 = 2;
+const QUEUE: u64 = 3;
+const QUEUE_LOST: u64 = 4;
+const PAUSED: u64 = 5;
+const RESUMED: u64 = 6;
+const DESTROYED: u64 = 7;
+
+/// Where each of them is in ANativeActivityCallbacks. A window that is new, has another size or has to be
+/// drawn again is all the same here.
+static SLOTS: [[usize; 2]; 9] =
+    [[7, 1], [8, 1], [9, 1], [10, 2], [11, 3], [12, 4], [3, 5], [1, 6], [5, 7]];
+
+struct Activity {
+    c: C,
+    activity: u64,
+    program: Program,
+    queue: u64,
+    wake: [i32; 2],
+    answer: [i32; 2],
+    is_open: bool,
+    is_handed_over: bool,
+}
+
+pub fn run(c: C, block: usize) {
+    unsafe {
+        let mut own = Activity {
+            c,
+            activity: word_at(block + 32),
+            program: Program::new(c),
+            queue: 0,
+            wake: [int(half_at(block + 40) as u64), int(half_at(block + 44) as u64)],
+            answer: [int(half_at(block + 48) as u64), int(half_at(block + 52) as u64)],
+            is_open: true,
+            is_handed_over: false,
+        };
+        // All but the ones that a fault of this thread makes, and those that Android's C library uses.
+        set_blocked(c, 0x7fff_fa07);
+        let callbacks = word_at(own.activity as usize) as usize;
+        let first = word_at(block + 56) as usize;
+        let mut i = 0;
+        while i < SLOTS.len() {
+            let slot = SLOTS[i];
+            set_word(callbacks + slot[0] * 8, (first + (slot[1] - 1) * 16) as u64);
+            i += 1;
+        }
+        own.program.watch(own.wake[0], CALLBACK, 1);
+        if !own.start() {
+            c.log(LOG_ERROR, b"the program doesn't start\0");
+            own.finish();
+        }
+        own.tell_done();
+        own.follow();
+        // The rest of the process is Android's, which may use it for the next activity.
+        c.free(block);
+        c.call(b"pthread_exit\0", &[0]);
+    }
+}
+
+impl Activity {
+    fn tell_done(&self) {
+        let byte = [0u8; 1];
+        self.c.write(self.answer[1], byte.as_ptr() as usize, 1);
+    }
+
+    fn finish(&self) {
+        self.c.call(b"ANativeActivity_finish\0", &[self.activity]);
+    }
+
+    fn follow(&mut self) {
+        let mut is_finishing = false;
+        while self.is_open {
+            let found = self.program.wait(-1);
+            if found == CALLBACK {
+                self.on_callback();
+            }
+            if found == INPUT {
+                self.on_input();
+            }
+            // The runtime of screen.rt has the screen, or the program is done.
+            if self.program.is_ready {
+                self.is_handed_over = true;
+            }
+            if (self.is_handed_over || self.program.is_finished) && !is_finishing && self.is_open {
+                is_finishing = true;
+                self.finish();
+            }
+        }
+    }
+
+    fn on_callback(&mut self) {
+        let mut message = [0u64; 2];
+        if self.c.read(self.wake[0], message.as_mut_ptr() as usize, 16) != 16 {
+            return;
+        }
+        let c = self.c;
+        let value = message[1];
+        match message[0] {
+            WINDOW => self.program.set_window(value),
+            WINDOW_LOST => self.program.set_window(0),
+            QUEUE => {
+                self.queue = value;
+                c.call(b"AInputQueue_attachLooper\0", &[value, self.program.looper(), INPUT as u64, 0, 0]);
+            }
+            QUEUE_LOST => {
+                c.call(b"AInputQueue_detachLooper\0", &[value]);
+                self.queue = 0;
+            }
+            PAUSED => self.program.send(PAUSE, 0, 0, 0),
+            RESUMED => self.program.send(RESUME, 0, 0, 0),
+            DESTROYED => {
+                self.close();
+                return;
+            }
+            _ => {}
+        }
+        self.tell_done();
+    }
+
+    /// The activity ends. Its thread still reads the answer, so that pipe's other end stays open, which is
+    /// one file for each time that the app is opened.
+    fn close(&mut self) {
+        let c = self.c;
+        // Nothing of this process, which Android gave a Java runtime, is needed when another has the screen.
+        if self.is_handed_over {
+            c.exit(0);
+        }
+        self.program.stop();
+        self.program.forget(self.wake[0]);
+        c.close(self.wake[0]);
+        c.close(self.wake[1]);
+        self.tell_done();
+        c.close(self.answer[1]);
+        self.is_open = false;
+    }
+
+    // ---- Input
+
+    fn on_input(&mut self) {
+        let c = self.c;
+        let mut event = 0u64;
+        let to = &mut event as *mut u64 as usize as u64;
+        while self.queue != 0 && int(c.call(b"AInputQueue_getEvent\0", &[self.queue, to])) >= 0 {
+            let queue = self.queue;
+            if c.call(b"AInputQueue_preDispatchEvent\0", &[queue, event]) as u32 != 0 {
+                continue;
+            }
+            let is_motion = c.call(b"AInputEvent_getType\0", &[event]) as u32 == 2;
+            let handled = if is_motion { self.on_motion(event) } else { self.on_key(event) };
+            c.call(b"AInputQueue_finishEvent\0", &[queue, event, handled]);
+        }
+    }
+
+    fn on_key(&mut self, event: u64) -> u64 {
+        let c = self.c;
+        let code = int(c.call(b"AKeyEvent_getKeyCode\0", &[event]));
+        // Android closes the app for the Back key, which is 4.
+        if code != 4 {
+            let is_down = c.call(b"AKeyEvent_getAction\0", &[event]) as u32 == 0;
+            self.program.send(if is_down { KEY_DOWN } else { KEY_UP }, code, 0, 0);
+        }
+        0
+    }
+
+    fn on_motion(&mut self, event: u64) -> u64 {
+        let c = self.c;
+        let action = c.call(b"AMotionEvent_getAction\0", &[event]) as u32;
+        let index = ((action >> 8) & 255) as u64;
+        match action & 255 {
+            // The first pointer goes down, or another one.
+            0 | 5 => self.send_pointer(DOWN, event, index),
+            // The last one goes up, Android takes the gesture for itself, or one of several goes up.
+            1 | 3 | 6 => self.send_pointer(UP, event, index),
+            2 => self.send_moves(event),
+            _ => return 0,
+        }
+        1
+    }
+
+    fn send_pointer(&mut self, kind: u32, event: u64, index: u64) {
+        let c = self.c;
+        let x = c.float(b"AMotionEvent_getX\0", &[event, index]);
+        let y = c.float(b"AMotionEvent_getY\0", &[event, index]);
+        let pointer = int(c.call(b"AMotionEvent_getPointerId\0", &[event, index]));
+        self.program.touch(kind, x, y, pointer);
+    }
+
+    /// Android puts the moves since the last frame of the screen in one event.
+    fn send_moves(&mut self, event: u64) {
+        let c = self.c;
+        let pointers = c.call(b"AMotionEvent_getPointerCount\0", &[event]);
+        let moves = c.call(b"AMotionEvent_getHistorySize\0", &[event]);
+        for earlier in 0..moves {
+            for index in 0..pointers {
+                let x = c.float(b"AMotionEvent_getHistoricalX\0", &[event, index, earlier]);
+                let y = c.float(b"AMotionEvent_getHistoricalY\0", &[event, index, earlier]);
+                let pointer = int(c.call(b"AMotionEvent_getPointerId\0", &[event, index]));
+                self.program.touch(MOVE, x, y, pointer);
+            }
+        }
+        for index in 0..pointers {
+            self.send_pointer(MOVE, event, index);
+        }
+    }
+
+    // ---- Starting the program
+
+    fn start(&mut self) -> bool {
+        let c = self.c;
+        // Where this library is, a Dl_info's first word tells.
+        let mut info = [0u64; 4];
+        let to = info.as_mut_ptr() as usize as u64;
+        let inside = unsafe { word_at(word_at(self.activity as usize) as usize + 5 * 8) };
+        if c.call(b"dladdr\0", &[inside, to]) as u32 == 0 {
+            return false;
+        }
+        let library = info[0] as usize;
+        let mut program = Line::new();
+        add_beside(&mut program, library, b"libprogram.so");
+        let mut runtime = Line::new();
+        add_beside(&mut runtime, library, b"libscreen.so");
+
+        let folder = unsafe { word_at(self.activity as usize + 32) };
+        let place = Place { user: 0, folder, keeps_errors: false };
+        if c.call(b"access\0", &[text(runtime.for_c()), 0]) as u32 != 0 {
+            let arguments = [text(program.for_c()), 0];
+            return self.program.start(&arguments, place);
+        }
+        // `package --root` puts the runtime of screen.rt into the app. Root's shell starts it, and it runs the
+        // program as this app's user. None of these paths has a quote in it.
+        let mut command = Line::new();
+        command.add(b"exec '");
+        command.add(runtime.text());
+        command.add(b"' --app ");
+        command.add_number(c.call(b"getuid\0", &[]) as u32);
+        command.add(b" '");
+        command.add(program.text());
+        command.add(b"' '");
+        add_string(&mut command, folder as usize);
+        command.add(b"'");
+        let arguments = [
+            text(b"/system/bin/sh\0"),
+            text(b"-c\0"),
+            text(b"su -c \"$1\" 2>&1 || echo 'This app needs root access, and got none.'\0"),
+            text(b"rattle\0"),
+            text(command.for_c()),
+            0,
+        ];
+        self.program.is_launcher = true;
+        self.program.start(&arguments, place)
+    }
+}
+
+fn add_string(line: &mut Line, from: usize) {
+    let mut at = from;
+    loop {
+        let byte = unsafe { byte_at(at) };
+        if byte == 0 {
+            return;
+        }
+        line.push(byte);
+        at += 1;
+    }
+}
+
+/// Adds the path of a file in the same folder as another one.
+fn add_beside(line: &mut Line, path: usize, name: &[u8]) {
+    let mut length = 0;
+    let mut folder = 0;
+    loop {
+        let byte = unsafe { byte_at(path + length) };
+        if byte == 0 {
+            break;
+        }
+        length += 1;
+        if byte == b'/' {
+            folder = length;
+        }
+    }
+    for i in 0..folder {
+        line.push(unsafe { byte_at(path + i) });
+    }
+    line.add(name);
+}

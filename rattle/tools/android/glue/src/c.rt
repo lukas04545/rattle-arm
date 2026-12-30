@@ -1,0 +1,213 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Android's C functions, by name. ../start-aarch64.S and ../start-x86_64.S make the calls, since Rattle has
+//! no way to, and say what the block of words that they pass has.
+
+use os::inputs;
+
+pub type Arguments = [u64; 13];
+
+type Call = unsafe fn(usize, *const u64, *mut u64) -> u64;
+
+pub const LOG_INFO: u64 = 4;
+pub const LOG_ERROR: u64 = 6;
+
+#[derive(Clone, Copy)]
+pub struct C {
+    call: Call,
+    find: usize,
+    is_arm: bool,
+}
+
+/// The block's address.
+pub fn block() -> usize {
+    unsafe {
+        let bounds = inputs().as_ptr() as *const u8 as usize;
+        let arguments = word_at(bounds + 24) as usize;
+        word_at(word_at(arguments) as usize) as usize
+    }
+}
+
+pub unsafe fn word_at(address: usize) -> u64 {
+    unsafe { *(address as *const u64) }
+}
+
+pub unsafe fn set_word(address: usize, value: u64) {
+    unsafe { *(address as *mut u64) = value }
+}
+
+pub unsafe fn half_at(address: usize) -> u32 {
+    unsafe { *(address as *const u32) }
+}
+
+pub unsafe fn set_half(address: usize, value: u32) {
+    unsafe { *(address as *mut u32) = value }
+}
+
+pub unsafe fn byte_at(address: usize) -> u8 {
+    unsafe { *(address as *const u8) }
+}
+
+pub unsafe fn set_byte(address: usize, value: u8) {
+    unsafe { *(address as *mut u8) = value }
+}
+
+/// Where a string for C starts. It has to end with a zero.
+pub fn text(bytes: &[u8]) -> u64 {
+    bytes.as_ptr() as usize as u64
+}
+
+pub fn int(value: u64) -> i32 {
+    value as u32 as i32
+}
+
+impl C {
+    pub fn new(block: usize) -> C {
+        unsafe {
+            C {
+                call: core::mem::transmute::<usize, Call>(word_at(block + 8) as usize),
+                find: word_at(block + 16) as usize,
+                is_arm: word_at(block + 24) == 1,
+            }
+        }
+    }
+
+    fn raw(&self, function: usize, arguments: &Arguments, float: &mut u64) -> u64 {
+        let call = self.call;
+        unsafe { call(function, arguments.as_ptr(), float as *mut u64) }
+    }
+
+    /// Looks a name up, in one library or, for 0, in all that this one uses. Gives 0 if there is none.
+    pub fn find(&self, library: u64, name: &[u8]) -> usize {
+        let mut arguments = [0u64; 13];
+        arguments[0] = library;
+        arguments[1] = text(name);
+        let mut float = 0;
+        self.raw(self.find, &arguments, &mut float) as usize
+    }
+
+    pub fn need(&self, library: u64, name: &[u8]) -> usize {
+        let found = self.find(library, name);
+        if found == 0 {
+            self.write_error(b"rattle: this version of Android lacks ");
+            self.write_error(&name[..name.len() - 1]);
+            self.write_error(b"\n");
+            self.log(LOG_ERROR, b"this version of Android lacks a function:\0");
+            self.log(LOG_ERROR, name);
+            self.exit(1);
+        }
+        found
+    }
+
+    /// Calls a function at an address.
+    pub fn at(&self, function: usize, given: &[u64]) -> u64 {
+        let mut arguments = [0u64; 13];
+        let mut i = 0;
+        while i < given.len() {
+            arguments[i] = given[i];
+            i += 1;
+        }
+        let mut float = 0;
+        self.raw(function, &arguments, &mut float)
+    }
+
+    /// Calls a C++ function that returns something too large for registers, or with a destructor, and gives
+    /// its first four words.
+    pub fn at_into(&self, function: usize, given: &[u64]) -> [u64; 4] {
+        let mut result = [0u64; 4];
+        let to = result.as_mut_ptr() as usize as u64;
+        let mut arguments = [0u64; 13];
+        // Where that goes is told in x8 on AArch64, and by one more argument on x86-64.
+        let first = if self.is_arm { 0 } else { 1 };
+        arguments[if self.is_arm { 12 } else { 0 }] = to;
+        let mut i = 0;
+        while i < given.len() {
+            arguments[first + i] = given[i];
+            i += 1;
+        }
+        let mut float = 0;
+        self.raw(function, &arguments, &mut float);
+        result
+    }
+
+    /// Calls a C function by its name.
+    pub fn call(&self, name: &[u8], given: &[u64]) -> u64 {
+        self.at(self.need(0, name), given)
+    }
+
+    /// Calls one that returns a `float`, and gives that without its fraction.
+    pub fn float(&self, name: &[u8], given: &[u64]) -> i64 {
+        let mut arguments = [0u64; 13];
+        let mut i = 0;
+        while i < given.len() {
+            arguments[i] = given[i];
+            i += 1;
+        }
+        let mut float = 0;
+        self.raw(self.need(0, name), &arguments, &mut float);
+        whole(float as u32)
+    }
+
+    pub fn log(&self, priority: u64, line: &[u8]) {
+        self.call(b"__android_log_write\0", &[priority, text(b"rattle\0"), text(line)]);
+    }
+
+    fn write_error(&self, bytes: &[u8]) {
+        self.call(b"write\0", &[2, text(bytes), bytes.len() as u64]);
+    }
+
+    pub fn exit(&self, status: u64) {
+        self.call(b"_exit\0", &[status]);
+    }
+
+    /// Ends the process, after telling why. The text ends with a zero.
+    pub fn fail(&self, why: &[u8]) {
+        self.write_error(b"rattle: ");
+        self.write_error(&why[..why.len() - 1]);
+        self.write_error(b"\n");
+        self.log(LOG_ERROR, why);
+        self.exit(1);
+    }
+
+    pub fn close(&self, file: i32) {
+        self.call(b"close\0", &[file as u64]);
+    }
+
+    /// Reads at most so many bytes. 0 is the end, and less an error.
+    pub fn read(&self, file: i32, to: usize, count: usize) -> i64 {
+        self.call(b"read\0", &[file as u64, to as u64, count as u64]) as i64
+    }
+
+    pub fn write(&self, file: i32, from: usize, count: usize) -> i64 {
+        self.call(b"write\0", &[file as u64, from as u64, count as u64]) as i64
+    }
+
+    /// Two ends of a pipe that no other program inherits, or two negative numbers.
+    pub fn pipe(&self) -> [i32; 2] {
+        let mut ends = [-1i32; 2];
+        let to = ends.as_mut_ptr() as usize as u64;
+        self.call(b"pipe2\0", &[to, 0x80000]);
+        ends
+    }
+
+    /// Zeroed memory, or 0.
+    pub fn allocate(&self, bytes: usize) -> usize {
+        self.call(b"calloc\0", &[1, bytes as u64]) as usize
+    }
+
+    pub fn free(&self, address: usize) {
+        self.call(b"free\0", &[address as u64]);
+    }
+}
+
+/// The whole part of a `float` whose bits these are. Stage 0's backend for x86-64 has no such cast.
+fn whole(bits: u32) -> i64 {
+    let exponent = (bits >> 23) & 255;
+    let digits = ((bits & 0x7f_ffff) | 0x80_0000) as i64;
+    if exponent < 127 || exponent > 160 {
+        return 0;
+    }
+    let size = if exponent >= 150 { digits << (exponent - 150) } else { digits >> (150 - exponent) };
+    if bits >> 31 == 1 { -size } else { size }
+}

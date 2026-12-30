@@ -1,0 +1,246 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a window shows: the text or the last frame of a program.
+
+use crate::c::{C, byte_at, set_byte, set_half};
+use crate::font::FONT;
+
+pub const ROWS: usize = 512;
+pub const COLUMNS: usize = 256;
+
+const FORMAT: u64 = 2; // WINDOW_FORMAT_RGBX_8888
+const BACKGROUND: u32 = 0xff14_1414;
+const INK: u32 = 0xffe6_e6e6;
+
+pub struct View {
+    c: C,
+    window: u64,
+    pub window_width: i32,
+    pub window_height: i32,
+
+    /// The last frame, or 0 while the program writes text.
+    pub pixels: usize,
+    pub width: i32,
+    pub height: i32,
+
+    /// Rows of characters, kept in a ring. A zero ends each.
+    letters: usize,
+    row: usize,
+    column: usize,
+    columns: usize,
+}
+
+/// An ANativeWindow_Buffer.
+#[derive(Clone, Copy)]
+struct Buffer {
+    width: usize,
+    height: usize,
+    stride: usize,
+    bits: usize,
+}
+
+fn smaller(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// How large a pixel of the font is, so that a line has about 48 characters.
+fn text_scale(width: usize) -> usize {
+    let scale = width / (6 * 48);
+    if scale < 1 { 1 } else { scale }
+}
+
+impl View {
+    pub fn new(c: C) -> View {
+        let letters = c.allocate(ROWS * COLUMNS);
+        if letters == 0 {
+            c.fail(b"there is no memory\0");
+        }
+        View {
+            c,
+            window: 0,
+            window_width: 0,
+            window_height: 0,
+            pixels: 0,
+            width: 0,
+            height: 0,
+            letters,
+            row: 0,
+            column: 0,
+            columns: 48,
+        }
+    }
+
+    pub fn free(&mut self) {
+        self.c.free(self.letters);
+        self.c.free(self.pixels);
+    }
+
+    fn resize(&self, width: i32, height: i32) {
+        let c = self.c;
+        c.call(b"ANativeWindow_setBuffersGeometry\0", &[self.window, width as u64, height as u64, FORMAT]);
+    }
+
+    /// Gives the window that there is from now on, or 0.
+    pub fn set_window(&mut self, window: u64) {
+        let c = self.c;
+        self.window = window;
+        if window == 0 {
+            return;
+        }
+        // The window's own size, and not the last frame's.
+        self.resize(0, 0);
+        self.window_width = c.call(b"ANativeWindow_getWidth\0", &[window]) as u32 as i32;
+        self.window_height = c.call(b"ANativeWindow_getHeight\0", &[window]) as u32 as i32;
+        let width = if self.window_width > 0 { self.window_width as usize } else { 0 };
+        let scale = text_scale(width);
+        let columns = if width > 8 * scale { (width - 8 * scale) / (6 * scale) } else { 1 };
+        self.columns = if columns < 1 { 1 } else { smaller(columns, COLUMNS - 1) };
+        self.draw();
+    }
+
+    /// Takes a new frame's pixels, which it frees later.
+    pub fn show(&mut self, pixels: usize, width: i32, height: i32) {
+        self.c.free(self.pixels);
+        self.pixels = pixels;
+        self.width = width;
+        self.height = height;
+        self.draw();
+    }
+
+    pub fn draw(&self) {
+        if self.window == 0 {
+            return;
+        }
+        let c = self.c;
+        // Android scales a frame to the window. Zeros stand for the window's own size.
+        if self.pixels != 0 {
+            self.resize(self.width, self.height);
+        } else {
+            self.resize(0, 0);
+        }
+        let mut raw = [0u64; 8];
+        let at = raw.as_mut_ptr() as usize;
+        if c.call(b"ANativeWindow_lock\0", &[self.window, at as u64, 0]) as u32 != 0 {
+            return;
+        }
+        let to = Buffer {
+            width: (raw[0] as u32) as usize,
+            height: (raw[0] >> 32) as usize,
+            stride: (raw[1] as u32) as usize,
+            bits: raw[2] as usize,
+        };
+        if self.pixels != 0 {
+            self.draw_frame(to);
+        } else {
+            self.draw_text(to);
+        }
+        c.call(b"ANativeWindow_unlockAndPost\0", &[self.window]);
+    }
+
+    fn copy(&self, to: usize, from: usize, bytes: usize) {
+        self.c.call(b"memcpy\0", &[to as u64, from as u64, bytes as u64]);
+    }
+
+    fn draw_frame(&self, to: Buffer) {
+        let width = smaller(self.width as usize, to.width);
+        let height = smaller(self.height as usize, to.height);
+        for y in 0..height {
+            self.copy(to.bits + y * to.stride * 4, self.pixels + y * self.width as usize * 4, width * 4);
+        }
+    }
+
+    fn draw_text(&self, to: Buffer) {
+        if to.width == 0 || to.height == 0 {
+            return;
+        }
+        for x in 0..to.width {
+            unsafe { set_half(to.bits + x * 4, BACKGROUND) };
+        }
+        for y in 1..to.height {
+            self.copy(to.bits + y * to.stride * 4, to.bits, to.width * 4);
+        }
+        let scale = text_scale(to.width);
+        // The top is often behind the status bar or a camera.
+        let top = to.height / 16;
+        let line_height = 10 * scale;
+        let room = if to.height > top + 4 * scale { to.height - top - 4 * scale } else { 0 };
+        let visible = smaller(room / line_height, ROWS - 1);
+        let first = if self.row + 1 > visible { self.row + 1 - visible } else { 0 };
+        for row in first..self.row + 1 {
+            self.draw_line(to, row, top + (row - first) * line_height, scale);
+        }
+    }
+
+    fn draw_line(&self, to: Buffer, row: usize, top: usize, scale: usize) {
+        let line = self.letters + row % ROWS * COLUMNS;
+        for x in 0..COLUMNS {
+            let letter = unsafe { byte_at(line + x) };
+            if letter == 0 {
+                return;
+            }
+            if letter != b' ' {
+                draw_letter(to, 4 * scale + 6 * scale * x, top, scale, letter);
+            }
+        }
+    }
+
+    // ---- Text
+
+    fn new_line(&mut self) {
+        self.row += 1;
+        self.column = 0;
+        let c = self.c;
+        c.call(b"memset\0", &[(self.letters + self.row % ROWS * COLUMNS) as u64, 0, COLUMNS as u64]);
+    }
+
+    /// Ends the line that was begun, if any.
+    pub fn end_line(&mut self) {
+        if self.column > 0 {
+            self.new_line();
+        }
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.add_byte(bytes[i]);
+            i += 1;
+        }
+    }
+
+    fn add_byte(&mut self, byte: u8) {
+        if byte == b'\n' {
+            self.new_line();
+            return;
+        }
+        if byte == b'\r' {
+            self.column = 0;
+            return;
+        }
+        // The rest of a character that the font lacks.
+        if byte >= 0x80 && byte < 0xc0 {
+            return;
+        }
+        if self.column >= self.columns {
+            self.new_line();
+        }
+        let shown = if byte == b'\t' { b' ' } else if byte < b' ' { b'?' } else { byte };
+        unsafe { set_byte(self.letters + self.row % ROWS * COLUMNS + self.column, shown) };
+        self.column += 1;
+    }
+}
+
+fn draw_letter(to: Buffer, left: usize, top: usize, scale: usize, letter: u8) {
+    let known = if letter < b' ' || letter > b'~' { b'?' } else { letter };
+    let columns = FONT[(known - b' ') as usize];
+    for x in 0..5 * scale {
+        let bits = columns[x / scale];
+        for y in 0..7 * scale {
+            let is_ink = (bits >> ((y / scale) as u32)) & 1 == 1;
+            if is_ink && left + x < to.width && top + y < to.height {
+                unsafe { set_half(to.bits + ((top + y) * to.stride + left + x) * 4, INK) };
+            }
+        }
+    }
+}

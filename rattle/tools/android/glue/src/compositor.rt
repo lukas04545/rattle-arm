@@ -1,0 +1,226 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A surface on top of all others, straight from SurfaceFlinger, Android's compositor.
+//!
+//! No public function makes one without a Java window. These are private C++ functions, which differ between
+//! versions of Android. Transactions are public, and take an ASurfaceControl, which is a SurfaceControl.
+
+use crate::c::{C, half_at, int, text, word_at};
+
+const NOW: u64 = 2; // RTLD_NOW
+
+#[derive(Clone, Copy)]
+pub struct Compositor {
+    c: C,
+    gui: u64,
+    utils: u64,
+    client: usize,
+    /// The display's IBinder.
+    display: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Display {
+    pub stack: u32,
+    /// Quarters of a turn.
+    pub rotation: u32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Surface {
+    control: u64,
+    surface: u64,
+    pub window: u64,
+    pub display: Display,
+}
+
+impl Compositor {
+    pub fn connect(c: C) -> Compositor {
+        let gui = c.call(b"dlopen\0", &[text(b"libgui.so\0"), NOW]);
+        let binder = c.call(b"dlopen\0", &[text(b"libbinder.so\0"), NOW]);
+        let utils = c.call(b"dlopen\0", &[text(b"libutils.so\0"), NOW]);
+        if gui == 0 || binder == 0 || utils == 0 {
+            c.fail(b"Android's own libraries can't be loaded\0");
+        }
+        // The compositor calls back when it is done with a buffer.
+        let process = c.at_into(c.need(binder, b"_ZN7android12ProcessState4selfEv\0"), &[]);
+        c.at(c.need(binder, b"_ZN7android12ProcessState15startThreadPoolEv\0"), &[process[0]]);
+
+        let client = c.allocate(4096); // it has about a hundred bytes
+        let own = client as u64;
+        c.at(c.need(gui, b"_ZN7android21SurfaceComposerClientC1Ev\0"), &[own]);
+        c.at(c.need(utils, b"_ZNK7android7RefBase9incStrongEPKv\0"), &[own, own]);
+        if int(c.at(c.need(gui, b"_ZNK7android21SurfaceComposerClient9initCheckEv\0"), &[own])) != 0 {
+            c.fail(b"the compositor refuses. Only root and adb's shell user may draw\0");
+        }
+        let display = find_display(c, gui);
+        Compositor { c, gui, utils, client, display }
+    }
+
+    pub fn display(&self) -> Display {
+        let c = self.c;
+        let get = c.need(
+            self.gui,
+            b"_ZN7android21SurfaceComposerClient15getDisplayStateERKNS_2spINS_7IBinderEEEPNS_2ui12DisplayStateE\0",
+        );
+        let token = [self.display];
+        let mut state = [0u64; 8];
+        let to = state.as_mut_ptr() as usize as u64;
+        let failed = int(c.at(get, &[token.as_ptr() as usize as u64, to])) != 0;
+        let now = Display {
+            stack: state[0] as u32,
+            rotation: (state[0] >> 32) as u32 & 3,
+            width: state[1] as u32 as i32,
+            height: (state[1] >> 32) as u32 as i32,
+        };
+        if failed || now.width < 1 || now.height < 1 {
+            c.fail(b"the display has no size\0");
+        }
+        now
+    }
+
+    pub fn open(&self) -> Surface {
+        let c = self.c;
+        let display = self.display();
+        let control = self.create(display);
+        if control == 0 {
+            c.fail(b"the compositor gives no surface\0");
+        }
+        self.raise(control, display);
+
+        let mut get = c.find(self.gui, b"_ZN7android14SurfaceControl10getSurfaceEv\0");
+        if get == 0 {
+            get = c.need(self.gui, b"_ZNK7android14SurfaceControl10getSurfaceEv\0");
+        }
+        let surface = c.at_into(get, &[control])[0];
+        let window = window_of(surface);
+        if window == 0 {
+            c.fail(b"the surface has no window\0");
+        }
+        Surface { control, surface, window, display }
+    }
+
+    fn create(&self, display: Display) -> u64 {
+        let c = self.c;
+        let mut name = [0u64; 1]; // a String8 is one pointer
+        let name_at = name.as_mut_ptr() as usize as u64;
+        c.at(c.need(self.utils, b"_ZN7android7String8C1EPKc\0"), &[name_at, text(b"rattle\0")]);
+
+        let mut metadata = [0u64; 32];
+        let metadata_at = metadata.as_mut_ptr() as usize as u64;
+        let mut fill = c.find(self.gui, b"_ZN7android3gui13LayerMetadataC1Ev\0");
+        if fill == 0 {
+            fill = c.need(self.gui, b"_ZN7android13LayerMetadataC1Ev\0");
+        }
+        c.at(fill, &[metadata_at]);
+
+        let mut hint = [0u64; 1];
+        let hint_at = hint.as_mut_ptr() as usize as u64;
+        let nothing = [0u64; 1];
+        // Up to Android 11 the parent is a pointer, and then a reference to a handle.
+        let old = self.find_create_11();
+        let parent = if old != 0 { 0 } else { nothing.as_ptr() as usize as u64 };
+        let function = if old != 0 { old } else { self.find_create() };
+        let (width, height) = (display.width as u64, display.height as u64);
+        // 2 is WINDOW_FORMAT_RGBX_8888.
+        let given = [self.client as u64, name_at, width, height, 2, 0, parent, metadata_at, hint_at];
+        c.at_into(function, &given)[0]
+    }
+
+    fn find_create_11(&self) -> usize {
+        self.c.find(
+            self.gui,
+            b"_ZN7android21SurfaceComposerClient13createSurfaceERKNS_7String8EjjijPNS_14SurfaceControlENS_13LayerMetadataEPj\0",
+        )
+    }
+
+    fn find_create(&self) -> usize {
+        let c = self.c;
+        // Android 12 and 13
+        let found = c.find(
+            self.gui,
+            b"_ZN7android21SurfaceComposerClient13createSurfaceERKNS_7String8EjjijRKNS_2spINS_7IBinderEEENS_13LayerMetadataEPj\0",
+        );
+        if found != 0 {
+            return found;
+        }
+        c.need(
+            self.gui,
+            b"_ZN7android21SurfaceComposerClient13createSurfaceERKNS_7String8EjjiiRKNS_2spINS_7IBinderEEENS_3gui13LayerMetadataEPj\0",
+        )
+    }
+
+    /// Shows the surface in front of all others.
+    fn raise(&self, control: u64, display: Display) {
+        let c = self.c;
+        let change = c.call(b"ASurfaceTransaction_create\0", &[]);
+        // Android 13 and later show a surface only on the stack of layers that it names.
+        let mut choose = c.find(
+            self.gui,
+            b"_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEENS_2ui10LayerStackE\0",
+        );
+        if choose == 0 {
+            choose = c.find(
+                self.gui,
+                b"_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEEj\0",
+            );
+        }
+        if choose != 0 {
+            let handle = [control];
+            c.at(choose, &[change, handle.as_ptr() as usize as u64, display.stack as u64]);
+        }
+        c.call(b"ASurfaceTransaction_setZOrder\0", &[change, control, 0x7fff_fff0]);
+        c.call(b"ASurfaceTransaction_setVisibility\0", &[change, control, 1]);
+        c.call(b"ASurfaceTransaction_apply\0", &[change]);
+        c.call(b"ASurfaceTransaction_delete\0", &[change]);
+    }
+
+    pub fn close(&self, surface: Surface) {
+        let c = self.c;
+        let change = c.call(b"ASurfaceTransaction_create\0", &[]);
+        c.call(b"ASurfaceTransaction_setVisibility\0", &[change, surface.control, 0]);
+        c.call(b"ASurfaceTransaction_reparent\0", &[change, surface.control, 0]);
+        c.call(b"ASurfaceTransaction_apply\0", &[change]);
+        c.call(b"ASurfaceTransaction_delete\0", &[change]);
+        let drop = c.need(self.utils, b"_ZNK7android7RefBase9decStrongEPKv\0");
+        c.at(drop, &[surface.surface, 0]);
+        c.at(drop, &[surface.control, 0]);
+    }
+}
+
+fn find_display(c: C, gui: u64) -> u64 {
+    let get = c.need(gui, b"_ZN7android21SurfaceComposerClient21getPhysicalDisplayIdsEv\0");
+    let list = c.at_into(get, &[]); // a vector of 64-bit numbers
+    if list[0] == list[1] {
+        c.fail(b"there is no display\0");
+    }
+    let mut token = c.find(
+        gui,
+        b"_ZN7android21SurfaceComposerClient23getPhysicalDisplayTokenENS_17PhysicalDisplayIdE\0",
+    );
+    if token == 0 {
+        token = c.need(gui, b"_ZN7android21SurfaceComposerClient23getPhysicalDisplayTokenEm\0");
+    }
+    let display = c.at_into(token, &[unsafe { word_at(list[0] as usize) }])[0];
+    if display == 0 {
+        c.fail(b"there is no display\0");
+    }
+    display
+}
+
+/// A Surface has its ANativeWindow after its other base class, where that's magic number is.
+fn window_of(surface: u64) -> u64 {
+    if surface == 0 {
+        return 0;
+    }
+    for i in 0..64 {
+        let at = surface as usize + 8 * i;
+        if unsafe { half_at(at) } == 0x5f77_6e64 {
+            return at as u64; // "_wnd"
+        }
+    }
+    0
+}

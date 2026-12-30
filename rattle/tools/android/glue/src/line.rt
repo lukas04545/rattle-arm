@@ -1,0 +1,61 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A line of text for Android's log or the screen.
+
+pub const ROOM: usize = 1024;
+
+pub struct Line {
+    bytes: [u8; ROOM],
+    used: usize,
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line { bytes: [0; ROOM], used: 0 }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.used >= ROOM - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.used = 0;
+    }
+
+    pub fn push(&mut self, byte: u8) {
+        if !self.is_full() {
+            self.bytes[self.used] = byte;
+            self.used += 1;
+        }
+    }
+
+    pub fn add(&mut self, text: &[u8]) {
+        let mut i = 0;
+        while i < text.len() {
+            self.push(text[i]);
+            i += 1;
+        }
+    }
+
+    pub fn add_number(&mut self, value: u32) {
+        if value >= 10 {
+            self.add_number(value / 10);
+        }
+        self.push(b'0' + (value % 10) as u8);
+    }
+
+    pub fn text(&self) -> &[u8] {
+        &self.bytes[..self.used]
+    }
+
+    /// The same with a zero after it, for C.
+    pub fn for_c(&mut self) -> &[u8] {
+        self.bytes[self.used] = 0;
+        &self.bytes[..self.used + 1]
+    }
+}

@@ -1,0 +1,158 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! libscreen.so: `screen [--app USER] PROGRAM [FOLDER]` runs a program without any Java. It isn't an Android
+//! app, but a process of root or of adb's shell user. Its surface is from the compositor, and touches from
+//! the kernel. Both are native.
+//!
+//! `--app` is for a launcher app that has root, as ../../README.md describes: the program then runs as that
+//! app's user, and this process lives on when the app's ends.
+
+use crate::c::{C, byte_at, int, text, word_at};
+use crate::compositor::{Compositor, Display};
+use crate::devices::{Devices, FIRST};
+use crate::program::{Place, Program, READY};
+
+/// What `Program::wait` gives when the terminal is gone.
+const TERMINAL: i32 = 3;
+
+/// The shell's own words, as strings for C.
+#[derive(Clone, Copy)]
+struct Words {
+    count: usize,
+    at: usize,
+}
+
+impl Words {
+    fn get(self, index: usize) -> u64 {
+        if index < self.count { unsafe { word_at(self.at + index * 8) } } else { 0 }
+    }
+
+    fn is(self, index: usize, wanted: &[u8]) -> bool {
+        let at = self.get(index) as usize;
+        if at == 0 {
+            return false;
+        }
+        for i in 0..wanted.len() {
+            if unsafe { byte_at(at + i) } != wanted[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn run(c: C, block: usize) -> u64 {
+    let words = unsafe { Words { count: word_at(block + 32) as usize, at: word_at(block + 40) as usize } };
+    let is_app = words.count > 3 && words.is(1, b"--app\0");
+    let first = if is_app { 3 } else { 1 };
+    if words.count <= first {
+        c.fail(b"usage: screen [--app USER] PROGRAM [FOLDER]\0");
+    }
+    let user = if is_app { c.call(b"atoi\0", &[words.get(2)]) as u32 as u64 } else { 0 };
+    if is_app && (c.call(b"getuid\0", &[]) as u32 != 0 || user < 10000) {
+        c.fail(b"--app needs root, and the user of an app\0");
+    }
+    c.call(b"signal\0", &[13, 1]); // SIGPIPE and SIG_IGN
+    if is_app {
+        leave_app(c);
+    }
+    let place = Place { user, folder: words.get(first + 1), keeps_errors: !is_app };
+    show(c, &[words.get(first), 0], place, is_app)
+}
+
+fn show(c: C, arguments: &[u64], place: Place, is_app: bool) -> u64 {
+    let compositor = Compositor::connect(c);
+    let mut surface = compositor.open();
+    let mut program = Program::new(c);
+    let mut devices = Devices::open(c, &program);
+    if is_app {
+        say_ready(c);
+    } else {
+        // The terminal's end of the output closes when it goes away.
+        program.watch(1, TERMINAL, 0);
+    }
+    if !program.start(arguments, place) {
+        c.fail(b"the program doesn't start\0");
+    }
+    program.set_window(surface.window);
+    let mut closes = false;
+    let mut last = seconds(c);
+    let mut woken = last;
+    devices.wake();
+    while !closes && !program.is_finished {
+        let found = program.wait(1000);
+        if found >= FIRST {
+            closes = devices.read(&mut program, (found - FIRST) as usize, surface.display);
+        }
+        if found == TERMINAL {
+            closes = true;
+        }
+        let now = seconds(c);
+        if now >= woken + 10 {
+            woken = now;
+            devices.wake();
+        }
+        if now > last {
+            last = now;
+            if has_changed(surface.display, compositor.display()) {
+                let next = compositor.open();
+                program.set_window(next.window);
+                compositor.close(surface);
+                surface = next;
+            }
+        }
+    }
+    let was_running = program.stop();
+    compositor.close(surface);
+    if was_running { 0 } else { program.status }
+}
+
+fn has_changed(before: Display, now: Display) -> bool {
+    now.width != before.width || now.height != before.height || now.rotation != before.rotation
+}
+
+/// Since the device started.
+fn seconds(c: C) -> u64 {
+    let mut now = [0u64; 2];
+    c.call(b"clock_gettime\0", &[1, now.as_mut_ptr() as usize as u64]);
+    now[0]
+}
+
+/// Moves this process out of what Android ends together with the launcher app.
+fn leave_app(c: C) {
+    let child = int(c.call(b"fork\0", &[]));
+    if child < 0 {
+        c.fail(b"no process can be made\0");
+    }
+    if child > 0 {
+        // su has to stay until the app knows, since the output goes through it.
+        let mut status = 0u32;
+        c.call(b"waitpid\0", &[child as u64, &mut status as *mut u32 as usize as u64, 0]);
+        c.exit(((status >> 8) & 255) as u64);
+    }
+    c.call(b"setsid\0", &[]);
+    leave_group(c, b"/sys/fs/cgroup/cgroup.procs\0");
+    leave_group(c, b"/acct/cgroup.procs\0");
+    leave_group(c, b"/dev/cg2_bpf/cgroup.procs\0");
+}
+
+fn leave_group(c: C, path: &[u8]) {
+    // O_WRONLY and O_CLOEXEC
+    let to = int(c.call(b"open\0", &[text(path), 0x80001, 0]));
+    if to >= 0 {
+        c.write(to, text(b"0") as usize, 1);
+        c.close(to);
+    }
+}
+
+/// Tells the launcher app that it can go, and lets go of its pipes.
+fn say_ready(c: C) {
+    c.write(1, text(READY) as usize, READY.len());
+    let nothing = int(c.call(b"open\0", &[text(b"/dev/null\0"), 0x80002, 0]));
+    if nothing >= 0 {
+        for i in 0..3 {
+            c.call(b"dup2\0", &[nothing as u64, i]);
+        }
+    }
+}

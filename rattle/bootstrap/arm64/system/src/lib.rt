@@ -29,6 +29,11 @@ pub unsafe fn wait(word: *const u32, expected: u32);
 #[intrinsic = "wake"]
 pub fn wake_all(word: *const u32);
 
+/// Where the program's arguments start, where its environment starts, and where that ends: first for the
+/// strings, and then for the pointers to them.
+#[intrinsic = "inputs"]
+pub unsafe fn inputs() -> core::ptr::NonNull<[core::ptr::NonNull<u8>; 6]>;
+
 /// Writes all of it, or gives `false`.
 pub fn write_all(file: u32, bytes: &[u8]) -> bool {
     let mut done = 0;

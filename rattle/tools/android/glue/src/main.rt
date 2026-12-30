@@ -1,0 +1,27 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What Android loads to show a program: the library libmain.so of an app, and libscreen.so, which is an
+//! executable that needs no Java. One program is both, and ../start-aarch64.S tells which it is.
+
+#![dialect(Rust)]
+
+mod activity;
+mod c;
+mod compositor;
+mod devices;
+mod font;
+mod line;
+mod program;
+mod screen;
+mod view;
+
+fn main() -> u8 {
+    let block = c::block();
+    let own = c::C::new(block);
+    if unsafe { c::word_at(block) } == 1 {
+        activity::run(own, block);
+        return 0;
+    }
+    screen::run(own, block) as u8
+}

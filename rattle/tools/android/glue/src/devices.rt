@@ -1,0 +1,426 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The kernel's input devices: touch screens, keys, and one that keeps the screen on.
+
+use crate::c::{C, int, text};
+use crate::compositor::Display;
+use crate::line::Line;
+use crate::program::{DOWN, KEY_DOWN, KEY_UP, MOVE, Program, UP};
+
+/// `Program::wait` gives this and the ones after it, one for each device.
+pub const FIRST: i32 = 16;
+
+const DEVICES: usize = 32;
+const FINGERS: usize = 10;
+
+const EV_SYN: u32 = 0;
+const EV_KEY: u32 = 1;
+const EV_ABS: u32 = 3;
+const SYN_DROPPED: u32 = 3;
+const ABS_X: u32 = 0;
+const ABS_Y: u32 = 1;
+const ABS_MT_SLOT: u32 = 0x2f;
+const ABS_MT_POSITION_X: u32 = 0x35;
+const ABS_MT_POSITION_Y: u32 = 0x36;
+const ABS_MT_TRACKING_ID: u32 = 0x39;
+const BTN_TOUCH: u32 = 0x14a;
+const KEY_ESC: u32 = 1;
+const KEY_POWER: u32 = 116;
+const KEY_BACK: u32 = 158;
+const KEY_F24: u32 = 194;
+
+const EVENT: usize = 24;
+
+#[derive(Clone, Copy)]
+struct Finger {
+    is_down: bool,
+    was_down: bool,
+    has_moved: bool,
+    x: i32,
+    y: i32,
+    /// Where its touch began, and whether that was at a side or at the bottom.
+    start_x: i64,
+    start_y: i64,
+    from_side: bool,
+    from_bottom: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    value: i32,
+    low: i32,
+    high: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Device {
+    file: i32,
+    is_touch: bool,
+    has_slots: bool,
+    slot: i32,
+    was_dropped: bool,
+    x: Axis,
+    y: Axis,
+    fingers: [Finger; FINGERS],
+}
+
+pub struct Devices {
+    c: C,
+    all: [Device; DEVICES],
+    count: usize,
+    waker: i32,
+}
+
+const STILL: Axis = Axis { value: 0, low: 0, high: 0 };
+
+const NO_FINGER: Finger = Finger {
+    is_down: false,
+    was_down: false,
+    has_moved: false,
+    x: 0,
+    y: 0,
+    start_x: 0,
+    start_y: 0,
+    from_side: false,
+    from_bottom: false,
+};
+
+fn has_bit(bits: &[u8], n: u32) -> bool {
+    (bits[(n / 8) as usize] >> (n % 8)) & 1 == 1
+}
+
+fn control(c: C, file: i32, request: u64, argument: u64) -> i32 {
+    int(c.call(b"ioctl\0", &[file as u64, request, argument]))
+}
+
+/// EVIOCGABS
+fn axis(c: C, file: i32, code: u32) -> Axis {
+    let mut raw = [0i32; 6];
+    control(c, file, 0x8018_4540 + code as u64, raw.as_mut_ptr() as usize as u64);
+    Axis { value: raw[0], low: raw[1], high: raw[2] }
+}
+
+impl Device {
+    fn axes(&self) -> [u32; 2] {
+        if self.has_slots { [ABS_MT_POSITION_X, ABS_MT_POSITION_Y] } else { [ABS_X, ABS_Y] }
+    }
+
+    /// Reads where the fingers are. The kernel only reports values that change, so one that is the same as
+    /// in the last touch, maybe before this process started, never comes.
+    fn read_fingers(&mut self, c: C) {
+        if !self.is_touch {
+            return;
+        }
+        if !self.has_slots {
+            self.fingers[0].x = axis(c, self.file, ABS_X).value;
+            self.fingers[0].y = axis(c, self.file, ABS_Y).value;
+            return;
+        }
+        self.slot = axis(c, self.file, ABS_MT_SLOT).value;
+        let x = self.slots(c, ABS_MT_POSITION_X);
+        let y = self.slots(c, ABS_MT_POSITION_Y);
+        let touch = self.slots(c, ABS_MT_TRACKING_ID);
+        for i in 0..FINGERS {
+            self.fingers[i].x = x[i + 1];
+            self.fingers[i].y = y[i + 1];
+            self.fingers[i].is_down = touch[i + 1] >= 0;
+        }
+    }
+
+    /// EVIOCGMTSLOTS: the code and then a value for each slot. Those that the device doesn't have stay as
+    /// they are here, which is no finger.
+    fn slots(&self, c: C, code: u32) -> [i32; FINGERS + 1] {
+        let mut values = [-1i32; FINGERS + 1];
+        values[0] = code as i32;
+        control(c, self.file, 0x802c_450a, values.as_mut_ptr() as usize as u64);
+        values
+    }
+}
+
+impl Devices {
+    pub fn open(c: C, program: &Program) -> Devices {
+        let none = Device {
+            file: -1,
+            is_touch: false,
+            has_slots: false,
+            slot: 0,
+            was_dropped: false,
+            x: STILL,
+            y: STILL,
+            fingers: [NO_FINGER; FINGERS],
+        };
+        let mut devices = Devices { c, all: [none; DEVICES], count: 0, waker: -1 };
+        for n in 0..64 {
+            if devices.count < DEVICES {
+                devices.add(program, none, n);
+            }
+        }
+        devices.waker = open_waker(c);
+        devices
+    }
+
+    fn add(&mut self, program: &Program, none: Device, n: u32) {
+        let c = self.c;
+        let mut path = Line::new();
+        path.add(b"/dev/input/event");
+        path.add_number(n);
+        // O_RDONLY, O_NONBLOCK and O_CLOEXEC
+        let file = int(c.call(b"open\0", &[text(path.for_c()), 0x80800, 0]));
+        if file < 0 {
+            return;
+        }
+        let mut keys = [0u8; 96];
+        let mut axes = [0u8; 8];
+        // EVIOCGBIT
+        control(c, file, 0x8060_4521, keys.as_mut_ptr() as usize as u64);
+        control(c, file, 0x8008_4523, axes.as_mut_ptr() as usize as u64);
+        let mut device = none;
+        device.file = file;
+        device.has_slots = has_bit(&axes, ABS_MT_POSITION_X) && has_bit(&axes, ABS_MT_SLOT);
+        device.is_touch = device.has_slots || (has_bit(&axes, ABS_X) && has_bit(&keys, BTN_TOUCH));
+        if device.is_touch {
+            let codes = device.axes();
+            device.x = axis(c, file, codes[0]);
+            device.y = axis(c, file, codes[1]);
+            if device.x.high <= device.x.low || device.y.high <= device.y.low {
+                c.close(file);
+                return;
+            }
+            // EVIOCGRAB. Otherwise touches would also reach what is behind the surface. The power key stays
+            // Android's.
+            control(c, file, 0x4004_4590, 1);
+            device.read_fingers(c);
+        }
+        self.all[self.count] = device;
+        program.watch(file, FIRST + self.count as i32, 1);
+        self.count += 1;
+    }
+
+    /// Reads what a device has. True if the program should close.
+    pub fn read(&mut self, program: &mut Program, index: usize, on: Display) -> bool {
+        let c = self.c;
+        if index >= self.count {
+            return false;
+        }
+        let mut raw = [0u32; 64 * EVENT / 4];
+        let file = self.all[index].file;
+        let bytes = c.read(file, raw.as_mut_ptr() as usize, 64 * EVENT);
+        if bytes <= 0 {
+            // There was something to read, so the device is gone.
+            program.forget(file);
+            return false;
+        }
+        for i in 0..bytes as usize / EVENT {
+            let head = raw[i * 6 + 4];
+            if self.on_event(program, index, head & 0xffff, head >> 16, raw[i * 6 + 5] as i32, on) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_event(&mut self, program: &mut Program, index: usize, kind: u32, code: u32, value: i32, on: Display) -> bool {
+        let device = &mut self.all[index];
+        if kind == EV_SYN {
+            if code == SYN_DROPPED {
+                // Events were lost, and those up to the next report are useless.
+                device.was_dropped = true;
+                return false;
+            }
+            if device.was_dropped {
+                device.was_dropped = false;
+                for i in 0..FINGERS {
+                    device.fingers[i].has_moved = true;
+                }
+                device.read_fingers(self.c);
+            }
+            return device.is_touch && code == 0 && device.report(program, on);
+        }
+        if device.was_dropped {
+            return false;
+        }
+        if kind == EV_ABS && device.is_touch {
+            device.on_axis(code, value);
+        }
+        if kind == EV_KEY {
+            return device.on_key(program, code, value);
+        }
+        false
+    }
+
+    /// Android turns the screen off when it sees no input for a while, and it doesn't see the touches. So
+    /// this presses a key that means nothing.
+    pub fn wake(&self) {
+        if self.waker < 0 {
+            return;
+        }
+        let mut press = [0u32; 24];
+        press[4] = EV_KEY | (KEY_F24 << 16);
+        press[5] = 1;
+        press[16] = EV_KEY | (KEY_F24 << 16);
+        self.c.write(self.waker, press.as_ptr() as usize, 4 * EVENT);
+    }
+}
+
+/// Makes a keyboard with one key, or gives a negative number.
+fn open_waker(c: C) -> i32 {
+    // O_WRONLY, O_NONBLOCK and O_CLOEXEC
+    let file = int(c.call(b"open\0", &[text(b"/dev/uinput\0"), 0x80801, 0]));
+    if file < 0 {
+        return -1;
+    }
+    let mut setup = [0u8; 92];
+    setup[0] = 6; // BUS_VIRTUAL
+    setup[6] = 1;
+    let name = b"rattle";
+    for i in 0..name.len() {
+        setup[8 + i] = name[i];
+    }
+    // UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_SETUP and UI_DEV_CREATE
+    let failed = control(c, file, 0x4004_5564, EV_KEY as u64) != 0
+        || control(c, file, 0x4004_5565, KEY_F24 as u64) != 0
+        || control(c, file, 0x405c_5503, setup.as_ptr() as usize as u64) != 0
+        || control(c, file, 0x5501, 0) != 0;
+    if failed {
+        c.close(file);
+        return -1;
+    }
+    file
+}
+
+impl Device {
+    fn on_axis(&mut self, code: u32, value: i32) {
+        if self.has_slots && code == ABS_MT_SLOT {
+            self.slot = value;
+        }
+        if self.slot < 0 || self.slot >= FINGERS as i32 {
+            return;
+        }
+        let codes = self.axes();
+        let has_slots = self.has_slots;
+        let finger = &mut self.fingers[self.slot as usize];
+        if code == codes[0] {
+            finger.x = value;
+            finger.has_moved = true;
+        }
+        if code == codes[1] {
+            finger.y = value;
+            finger.has_moved = true;
+        }
+        if has_slots && code == ABS_MT_TRACKING_ID {
+            finger.is_down = value >= 0;
+        }
+    }
+
+    fn on_key(&mut self, program: &mut Program, code: u32, value: i32) -> bool {
+        if self.is_touch && code == BTN_TOUCH {
+            if !self.has_slots {
+                self.fingers[0].is_down = value != 0;
+            }
+            return false;
+        }
+        // With the power key the lock screen comes, and it needs the touches.
+        if code == KEY_POWER || code == KEY_BACK || code == KEY_ESC {
+            return value == 1;
+        }
+        let known = android_key(code);
+        if known != 0 && value != 2 {
+            program.send(if value != 0 { KEY_DOWN } else { KEY_UP }, known, 0, 0);
+        }
+        false
+    }
+
+    /// Sends what changed since the last report. True if the program should close.
+    fn report(&mut self, program: &mut Program, on: Display) -> bool {
+        let mut closes = false;
+        for i in 0..FINGERS {
+            let mut finger = self.fingers[i];
+            let kind = if finger.is_down != finger.was_down {
+                if finger.is_down { DOWN } else { UP }
+            } else if finger.is_down && finger.has_moved {
+                MOVE
+            } else {
+                0
+            };
+            if kind != 0 {
+                let at = self.place(finger, on);
+                program.touch(kind, at[0], at[1], i as i32);
+                if finger.is_closing(kind, at, on) {
+                    closes = true;
+                }
+            }
+            finger.was_down = finger.is_down;
+            finger.has_moved = false;
+            self.fingers[i] = finger;
+        }
+        closes
+    }
+
+    /// From the panel's coordinates to the screen's, which turns with the device.
+    fn place(&self, finger: Finger, on: Display) -> [i64; 2] {
+        let (width, height) = (on.width as i64, on.height as i64);
+        let is_sideways = on.rotation == 1 || on.rotation == 3;
+        let (wide, high) = if is_sideways { (height, width) } else { (width, height) };
+        let across = scaled(finger.x, self.x, wide);
+        let down = scaled(finger.y, self.y, high);
+        match on.rotation {
+            1 => [down, height - 1 - across],
+            2 => [width - 1 - across, height - 1 - down],
+            3 => [width - 1 - down, across],
+            _ => [across, down],
+        }
+    }
+}
+
+fn scaled(value: i32, axis: Axis, size: i64) -> i64 {
+    (value as i64 - axis.low as i64) * size / (axis.high as i64 - axis.low as i64 + 1)
+}
+
+fn distance(a: i64, b: i64) -> i64 {
+    if a > b { a - b } else { b - a }
+}
+
+impl Finger {
+    /// A swipe in from the left or right edge, or up from the bottom one, closes the program, since
+    /// Android's own gestures don't get these touches.
+    fn is_closing(&mut self, kind: u32, at: [i64; 2], on: Display) -> bool {
+        let (width, height) = (on.width as i64, on.height as i64);
+        if kind == DOWN {
+            self.start_x = at[0];
+            self.start_y = at[1];
+            self.from_side = at[0] * 100 < width * 3 || at[0] * 100 > width * 97;
+            self.from_bottom = at[1] * 100 > height * 98;
+            return false;
+        }
+        let dx = distance(at[0], self.start_x);
+        let dy = distance(at[1], self.start_y);
+        (self.from_side && dx * 5 > width && dx > dy) || (self.from_bottom && dy * 20 > height * 3 && dy > dx)
+    }
+}
+
+/// Android's codes for the kernel's keys: the first key, and the codes from there on.
+static ROWS: [(u32, &[u8]); 12] = [
+    (2, &[8, 9, 10, 11, 12, 13, 14, 15, 16, 7]),          // 1 to 0
+    (14, &[67, 61]),                                      // backspace, tab
+    (16, &[45, 51, 33, 46, 48, 53, 49, 37, 43, 44]),      // Q to P
+    (28, &[66]),                                          // enter
+    (30, &[29, 47, 32, 34, 35, 36, 38, 39, 40]),          // A to L
+    (42, &[59]),                                          // shift
+    (44, &[54, 52, 31, 50, 30, 42, 41]),                  // Z to M
+    (57, &[62]),                                          // space
+    (103, &[19]),                                         // up
+    (105, &[21, 22]),                                     // left, right
+    (108, &[20]),                                         // down
+    (114, &[25, 24]),                                     // volume
+];
+
+fn android_key(code: u32) -> i32 {
+    for i in 0..ROWS.len() {
+        let row = ROWS[i];
+        if code >= row.0 && ((code - row.0) as usize) < row.1.len() {
+            return row.1[(code - row.0) as usize] as i32;
+        }
+    }
+    0
+}
