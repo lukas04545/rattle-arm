@@ -60,3 +60,17 @@ The input ends when the app closes. If a program reads too slowly, events are dr
 - Android kills a process that makes a system call outside its list for apps. See also [what isn't translated](../../bootstrap/arm64/README.md#system-calls).
 - On an x86-64 emulator, pack a program for x86-64. Its translator for ARM doesn't start static programs reliably.
 - APKs have signature scheme v2 only. Google Play wants an app bundle, which this doesn't write.
+
+## Tests
+
+`cargo test` checks the files that `package` writes. The rest was tried by hand in emulators without hardware acceleration:
+
+| Android | Processor | What worked |
+|---|---|---|
+| 16 | ARM64 | Install, update, refusal of an update with another key, launch, touch, Back, uninstall, `run`, and install with `--here` as the shell user |
+| 16 | x86-64 | Install, launch, touch |
+| 11 | x86-64 | All of what is listed for ARM64 |
+
+Android 16 was Google's `aosp_atd` image, which has 4 KiB pages. No app has run on a real device yet, nor on a whole Android with 16 KiB pages.
+
+Google's emulator doesn't start an ARM64 image on an x86-64 computer, and its QEMU gets some vector code wrong there, which crashes Android's own Java runtime. If you see such crashes in an ARM64 image on x86-64, they aren't the app's.
