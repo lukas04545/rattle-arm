@@ -51,7 +51,7 @@ Such a program reads events from its standard input. Each has 16 bytes: a kind a
 | 5, 6 | A key goes down, goes up | Android's key code |
 | 7, 8 | The app is paused, goes on | |
 
-The input ends when the app closes. If a program reads too slowly, events are dropped. When it ends, so does the app. [examples/paint](examples/paint/src/main.rt) is a whole program.
+The input ends when the app closes. If a program reads too slowly, events are dropped. So are touches from before the first frame. When it ends, so does the app. [examples/paint](examples/paint/src/main.rt) is a whole program.
 
 ## Without Android's Java
 
@@ -85,7 +85,15 @@ Programs are the same for both, and can show text or frames. What differs from a
 | 16 | x86-64 | Install, launch, touch |
 | 11 | x86-64 | All of what is listed for ARM64 |
 
-The [runtime without Java](#without-androids-java) has only been tried on Android 16 for x86-64: as adb's shell user, and from an app's icon with a stand-in for `su` and SELinux set to permissive. Drawing, touch, a new display size, the edge swipe and the power key worked. A turned screen, ARM64 and a real Magisk or KernelSU are untested.
+The [runtime without Java](#without-androids-java):
+
+| Android | Processor | What worked |
+|---|---|---|
+| 16 | ARM64 | Drawing, touch and closing by a swipe, from an app's icon. Drawing and touch as adb's shell user, with SELinux enforcing |
+| 16 | x86-64 | The same, and the power key, text, a new display size, a longer time than the screen's timeout, and an app without root |
+| 11 | x86-64 | Drawing, touch and turning the screen, as adb's shell user |
+
+For the icon, a stand-in took the place of `su`, with SELinux permissive. Magisk and KernelSU are untested.
 
 Android 16 was Google's `aosp_atd` image, which has 4 KiB pages. No app has run on a real device yet, nor on a whole Android with 16 KiB pages.
 

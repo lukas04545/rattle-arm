@@ -28,6 +28,7 @@ typedef struct App {
   pthread_t reader, logger;
   int has_reader, has_logger;
   int child, input, output, errors, status;
+  uint32_t fingers;  // those whose touches the program gets
 
   // The rest is shared with the reader's thread.
   pthread_mutex_t lock;
@@ -275,14 +276,20 @@ static void send(App *app, uint32_t kind, int32_t a, int32_t b, int32_t c) {
 }
 
 static void send_position(App *app, uint32_t kind, float x, float y, int32_t pointer) {
-  // In the frame's own pixels, if there is one.
+  // Positions are in the frame's own pixels. A touch that starts before the first frame has none, so the
+  // program doesn't get any of it.
+  uint32_t finger = 1u << (pointer & 31);
   pthread_mutex_lock(&app->lock);
-  if (app->pixels && app->window_width > 0 && app->window_height > 0) {
+  int has_frame = app->pixels && app->window_width > 0 && app->window_height > 0;
+  if (has_frame) {
     x = x * (float)app->width / (float)app->window_width;
     y = y * (float)app->height / (float)app->window_height;
+    if (kind == EVENT_DOWN) app->fingers |= finger;
   }
+  int is_known = (app->fingers & finger) != 0;
+  if (kind == EVENT_UP) app->fingers &= ~finger;
   pthread_mutex_unlock(&app->lock);
-  send(app, kind, (int32_t)x, (int32_t)y, pointer);
+  if (is_known) send(app, kind, (int32_t)x, (int32_t)y, pointer);
 }
 
 // Gives the window that there is from now on, or null.
