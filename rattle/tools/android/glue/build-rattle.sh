@@ -22,10 +22,11 @@ core $PWD/../../../library/core/src/lib.rt
 os $PWD/../../../bootstrap/arm64/system/src/lib.rt
 glue $PWD/src/main.rt os
 END
+echo '{ global: ANativeActivity_onCreate; local: *; };' > "$work/exports"
 steps=$(realpath -m "${WORK:-$work/steps}")
 
 build() {
-  "${CLANG:-clang}" --target=$machine-linux-android24 -fuse-ld=lld -nostdlib -fPIC "$@"
+  "${CLANG:-clang}" --target=$machine-linux-android24 -nostdlib -fPIC -Wno-unused-command-line-argument -fuse-ld=lld "$@"
 }
 
 # stub LIBRARY FUNCTION...: a library with these functions, for the linker. The rest is found by name later.
@@ -71,6 +72,6 @@ END
       -Wl,--defsym,RATTLE_CODE=$code -Wl,--defsym,RATTLE_DATA=$data -Wl,-T,image.ld "$@" "$work/start.o" "$work/image.s" \
       -L"$work" -landroid -llog -ldl -lc
   }
-  link 1 -shared -Wl,-soname,libmain.so -Wl,--exclude-libs,ALL -o "$output/$abi/libmain.so"
+  link 1 -shared -Wl,-soname,libmain.so "-Wl,--version-script,$work/exports" -o "$output/$abi/libmain.so"
   link 0 -pie -Wl,-dynamic-linker,/system/bin/linker64 -o "$output/$abi/libscreen.so"
 done

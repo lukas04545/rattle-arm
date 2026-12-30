@@ -121,6 +121,7 @@ fn seconds(c: C) -> u64 {
 
 /// Moves this process out of what Android ends together with the launcher app.
 fn leave_app(c: C) {
+    // There is no other thread yet, so the new process may look names up.
     let child = int(c.call(b"fork\0", &[]));
     if child < 0 {
         c.fail(b"no process can be made\0");

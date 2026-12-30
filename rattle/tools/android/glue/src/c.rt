@@ -20,7 +20,7 @@ pub struct C {
     is_arm: bool,
 }
 
-/// The block's address.
+/// The block's address. It has to stay, since calls use it.
 pub fn block() -> usize {
     unsafe {
         let bounds = inputs().as_ptr() as *const u8 as usize;
@@ -66,7 +66,8 @@ impl C {
     pub fn new(block: usize) -> C {
         unsafe {
             C {
-                call: core::mem::transmute::<usize, Call>(word_at(block + 8) as usize),
+                // A function pointer of Rattle's points past a word that has the code's address.
+                call: core::mem::transmute::<usize, Call>(block + 16),
                 find: word_at(block + 16) as usize,
                 is_arm: word_at(block + 24) == 1,
             }

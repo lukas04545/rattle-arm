@@ -14,7 +14,7 @@ SECTIONS {
   .rela.plt : { *(.rela.plt) }
 
   . = ALIGN(0x4000);
-  rattle_image = .;
+  HIDDEN(rattle_image = .);
   .rattle.constants : { *(.rattle.constants) }
   . = rattle_image + RATTLE_CODE;
   .rattle.code : { *(.rattle.code) }

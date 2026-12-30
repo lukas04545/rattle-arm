@@ -345,12 +345,13 @@ impl Program {
         if input[0] < 0 || output[0] < 0 || errors[0] < 0 {
             return false;
         }
+        let steps = Steps::find(c);
         let child = int(c.call(b"fork\0", &[]));
         if child < 0 {
             return false;
         }
         if child == 0 {
-            become_program(c, arguments, place, [input[0], output[1], errors[1]]);
+            steps.take(c, arguments, place, [input[0], output[1], errors[1]]);
         }
         c.close(input[0]);
         c.close(output[1]);
@@ -434,33 +435,65 @@ impl Program {
     }
 }
 
-/// What the new process does, which has only functions that are safe between a fork and an exec.
-fn become_program(c: C, arguments: &[u64], place: Place, files: [i32; 3]) {
-    let user = place.user;
-    if user != 0 {
-        let failed = c.call(b"setgroups\0", &[0, 0]) as u32 != 0
-            || c.call(b"setgid\0", &[user]) as u32 != 0
-            || c.call(b"setuid\0", &[user]) as u32 != 0;
-        if failed {
-            c.exit(125);
+/// The functions that the new process calls, all of which are safe between a fork and an exec. Looking one
+/// up is not: another thread may have held the linker's lock at the fork, and is then not there to let go.
+struct Steps {
+    setgroups: usize,
+    setgid: usize,
+    setuid: usize,
+    prctl: usize,
+    chdir: usize,
+    dup2: usize,
+    sigmask: usize,
+    execve: usize,
+    exit: usize,
+    environment: u64,
+}
+
+impl Steps {
+    fn find(c: C) -> Steps {
+        Steps {
+            setgroups: c.need(0, b"setgroups\0"),
+            setgid: c.need(0, b"setgid\0"),
+            setuid: c.need(0, b"setuid\0"),
+            prctl: c.need(0, b"prctl\0"),
+            chdir: c.need(0, b"chdir\0"),
+            dup2: c.need(0, b"dup2\0"),
+            sigmask: c.need(0, b"pthread_sigmask\0"),
+            execve: c.need(0, b"execve\0"),
+            exit: c.need(0, b"_exit\0"),
+            environment: unsafe { word_at(c.need(0, b"environ\0")) },
         }
     }
-    // PR_SET_PDEATHSIG, after setuid, which clears it.
-    c.call(b"prctl\0", &[1, 9]);
-    if place.folder != 0 {
-        c.call(b"chdir\0", &[place.folder]);
-    }
-    for i in 0..3 {
-        if i < 2 || !place.keeps_errors {
-            if (c.call(b"dup2\0", &[files[i] as u64, i as u64]) as u32 as i32) < 0 {
-                c.exit(126);
+
+    /// What the new process does. It must not use `C::call`, which looks a name up.
+    fn take(&self, c: C, arguments: &[u64], place: Place, files: [i32; 3]) {
+        let user = place.user;
+        if user != 0 {
+            let failed = c.at(self.setgroups, &[0, 0]) as u32 != 0
+                || c.at(self.setgid, &[user]) as u32 != 0
+                || c.at(self.setuid, &[user]) as u32 != 0;
+            if failed {
+                c.at(self.exit, &[125]);
             }
         }
+        // PR_SET_PDEATHSIG, after setuid, which clears it.
+        c.at(self.prctl, &[1, 9]);
+        if place.folder != 0 {
+            c.at(self.chdir, &[place.folder]);
+        }
+        for i in 0..3 {
+            if i < 2 || !place.keeps_errors {
+                if int(c.at(self.dup2, &[files[i] as u64, i as u64])) < 0 {
+                    c.at(self.exit, &[126]);
+                }
+            }
+        }
+        let none = [0u64];
+        c.at(self.sigmask, &[2, address_of_words(&none), 0]);
+        c.at(self.execve, &[arguments[0], address_of_words(arguments), self.environment]);
+        c.at(self.exit, &[127]);
     }
-    set_blocked(c, 0);
-    let environment = unsafe { word_at(c.need(0, b"environ\0")) };
-    c.call(b"execve\0", &[arguments[0], address_of_words(arguments), environment]);
-    c.exit(127);
 }
 
 fn address_of_words(words: &[u64]) -> u64 {
