@@ -1,0 +1,200 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Small tests of a processor's work. app.rs asks for them on the standard input: a test's number in one byte, and in
+//! four how often to run it. The answer is its result in eight bytes, all little-endian. app.rs measures how long that
+//! takes, since stage 0 has no clock. ../build.sh compiles this file twice, with stage 0 and with rustc. Bench.java
+//! does the same.
+
+#![dialect(Rust)]
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use os::{read_all, write_all};
+
+const FLAGS: usize = 32768;
+const NUMBERS: usize = 4096;
+const SIDE: usize = 32;
+const CELLS: usize = SIDE * SIDE;
+
+/// Read before each pass, so that a compiler can't work a result out beforehand or keep it.
+static SEED: AtomicU32 = AtomicU32::new(1);
+
+struct Room {
+    bytes: [u8; FLAGS],
+    numbers: [i32; NUMBERS],
+    table: [u32; 256],
+    a: [f64; CELLS],
+    b: [f64; CELLS],
+    c: [f64; CELLS],
+}
+
+fn fibonacci(n: u32) -> u32 {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+/// Function calls
+fn calls(_room: &mut Room, seed: u32) -> u64 {
+    fibonacci(21 + seed) as u64
+}
+
+/// Writes all over an array of bytes
+fn primes(room: &mut Room, seed: u32) -> u64 {
+    let flags = &mut room.bytes;
+    for i in 0..FLAGS {
+        flags[i] = 1;
+    }
+    let mut count = 0;
+    let mut i = 1 + seed as usize;
+    while i < FLAGS {
+        if flags[i] == 1 {
+            count += 1;
+            let mut multiple = i + i;
+            while multiple < FLAGS {
+                flags[multiple] = 0;
+                multiple += i;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn random(state: u32) -> u32 {
+    let mut x = state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 17);
+    x ^ (x << 5)
+}
+
+/// Comparisons that can't be predicted: a shell sort
+fn sort(room: &mut Room, seed: u32) -> u64 {
+    let numbers = &mut room.numbers;
+    let mut state = seed;
+    for i in 0..NUMBERS {
+        state = random(state);
+        numbers[i] = (state >> 1) as i32;
+    }
+    let mut gap = NUMBERS / 2;
+    while gap > 0 {
+        for i in gap..NUMBERS {
+            let number = numbers[i];
+            let mut at = i;
+            while at >= gap && numbers[at - gap] > number {
+                numbers[at] = numbers[at - gap];
+                at -= gap;
+            }
+            numbers[at] = number;
+        }
+        gap = gap / 2;
+    }
+    let mut digest = 0u32;
+    for i in 0..NUMBERS {
+        digest = digest.wrapping_mul(31).wrapping_add(numbers[i] as u32);
+    }
+    digest as u64
+}
+
+/// Floating point and memory
+fn matrix(room: &mut Room, seed: u32) -> u64 {
+    let step = if seed == 1 { 0.5 } else { 0.25 };
+    let mut value = 1.0;
+    for i in 0..CELLS {
+        room.a[i] = value;
+        room.b[i] = value - 100.0;
+        value = value + step;
+    }
+    let mut trace = 0.0;
+    for row in 0..SIDE {
+        for column in 0..SIDE {
+            let mut sum = 0.0;
+            for i in 0..SIDE {
+                sum = sum + room.a[row * SIDE + i] * room.b[i * SIDE + column];
+            }
+            room.c[row * SIDE + column] = sum;
+        }
+        trace = trace + room.c[row * SIDE + row];
+    }
+    trace.to_bits()
+}
+
+/// Floating point alone: the Mandelbrot set
+fn fractal(_room: &mut Room, seed: u32) -> u64 {
+    let step = if seed == 1 { 0.0625 } else { 0.125 };
+    let mut total = 0;
+    let mut y = -1.0;
+    for _row in 0..32 {
+        let mut x = -1.5;
+        for _column in 0..32 {
+            let (mut a, mut b) = (0.0, 0.0);
+            let mut i = 0;
+            while i < 200 && a * a + b * b < 4.0 {
+                let next = a * a - b * b + x;
+                b = (a + a) * b + y;
+                a = next;
+                i += 1;
+            }
+            total += i;
+            x = x + step;
+        }
+        y = y + step;
+    }
+    total
+}
+
+/// Bits and a table: CRC-32, as in ZIP files
+fn checksum(room: &mut Room, seed: u32) -> u64 {
+    for i in 0..256 {
+        let mut entry = i as u32;
+        for _bit in 0..8 {
+            entry = if entry & 1 == 1 { (entry >> 1) ^ 0xedb8_8320 } else { entry >> 1 };
+        }
+        room.table[i] = entry;
+    }
+    let mut state = seed;
+    for i in 0..FLAGS {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        room.bytes[i] = (state >> 16) as u8;
+    }
+    let mut crc = 0xffff_ffffu32;
+    for i in 0..FLAGS {
+        let index = (crc ^ room.bytes[i] as u32) & 255;
+        crc = (crc >> 8) ^ room.table[index as usize];
+    }
+    !crc as u64
+}
+
+/// Runs one test some number of times, and gives the last result.
+fn repeat(test: fn(&mut Room, u32) -> u64, room: &mut Room, passes: u32) -> u64 {
+    let mut result = 0;
+    for _pass in 0..passes {
+        result = test(room, SEED.load(Ordering::SeqCst));
+    }
+    result
+}
+
+fn main() -> u8 {
+    let mut room = Room {
+        bytes: [0; FLAGS],
+        numbers: [0; NUMBERS],
+        table: [0; 256],
+        a: [0.0; CELLS],
+        b: [0.0; CELLS],
+        c: [0.0; CELLS],
+    };
+    let mut request = [0u8; 5];
+    while read_all(0, &mut request) {
+        let test = match request[0] {
+            0 => calls,
+            1 => primes,
+            2 => sort,
+            3 => matrix,
+            4 => fractal,
+            _ => checksum,
+        };
+        let passes = u32::from_le_bytes([request[1], request[2], request[3], request[4]]);
+        if !write_all(1, &repeat(test, &mut room, passes).to_le_bytes()) {
+            return 1;
+        }
+    }
+    0
+}

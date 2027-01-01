@@ -19,6 +19,7 @@ rattle-android package --id ORG.EXAMPLE.APP [OPTION..] --output APP.apk PROGRAM
     --version-code N        has to rise with each update, by default 1
     --version-name TEXT     by default 1.0
     --permission NAME       such as android.permission.INTERNET, and can be repeated
+    --file NAME=FILE        puts a file beside the program, as libNAME.so, and can be repeated
     --root                  runs the program without Java, on a rooted phone
     --debuggable            lets debuggers attach
     --glue FOLDER           what glue/build.sh wrote, by default the folder `glue` beside this tool
@@ -126,6 +127,15 @@ fn package(mut arguments: Arguments) -> Result<(), String> {
     while let Some(permission) = arguments.option("--permission")? {
         permissions.push(permission);
     }
+    let mut files: Vec<(String, String)> = Vec::new();
+    while let Some(word) = arguments.option("--file")? {
+        let (name, path) = word.split_once('=').ok_or("--file needs NAME=FILE")?;
+        let is_plain = !name.is_empty() && name.bytes().all(|it| it.is_ascii_alphanumeric() || it == b'_' || it == b'-');
+        if !is_plain || ["main", "program", "screen"].contains(&name) || files.iter().any(|it| it.0 == name) {
+            return Err(format!("{name:?} can't name a file: it is taken, or has more than letters, digits, - and _"));
+        }
+        files.push((name.into(), path.into()));
+    }
     let program = arguments.only("a program")?;
 
     let program_bytes = read(&program)?;
@@ -148,6 +158,9 @@ fn package(mut arguments: Arguments) -> Result<(), String> {
     ];
     if is_root {
         entries.push(entry(&format!("lib/{abi}/libscreen.so"), read(glue.join(abi).join("libscreen.so"))?));
+    }
+    for (name, path) in files {
+        entries.push(entry(&format!("lib/{abi}/lib{name}.so"), read(path)?));
     }
     let parts = zip::write(&entries);
     let signed = sign::sign(parts, &sign::key_from(&key)?);

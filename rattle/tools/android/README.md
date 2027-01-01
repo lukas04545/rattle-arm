@@ -51,7 +51,9 @@ Such a program reads events from its standard input. Each has 16 bytes: a kind a
 | 5, 6 | A key goes down, goes up | Android's key code |
 | 7, 8 | The app is paused, goes on | |
 
-The input ends when the app closes. If a program reads too slowly, events are dropped. So are touches from before the first frame. When it ends, so does the app. [examples/paint](examples/paint/src/main.rt) is a whole program.
+The input ends when the app closes. If a program reads too slowly, events are dropped. So are touches from before the first frame. When it ends, so does the app. [examples/paint](examples/paint/src/main.rt) is a whole program. [examples/benchmark](examples/benchmark/README.md) shows text, and compares the speed of Rattle with that of Rust and Java.
+
+**More files.** `package --file NAME=FILE` puts a file beside the program, as `libNAME.so`. The program finds the folder from `/proc/self/exe`, and may also start programs from there, which Android forbids in the app's data folder.
 
 ## Without Android's Java
 
