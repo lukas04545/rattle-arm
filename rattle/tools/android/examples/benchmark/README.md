@@ -46,4 +46,4 @@ No phone has run it yet. The x86-64 builds of the Rust and Rattle programs took 
 | Checksum | 106 | 92.0 | 3009 |
 | Times as long as Rust, on average | 1 | 1.3 | 22 |
 
-Stage 0 keeps every variable in memory and makes a function call for each access to an array, which is most of the difference. This is its speed, and not that of Rattle's optimizing compiler, which has no ARM backend.
+Stage 0 keeps every variable in memory and does not optimize. This is its speed, and not that of Rattle's optimizing compiler, which has no ARM backend.
