@@ -46,10 +46,14 @@ for abi in arm64-v8a x86_64; do
   WORK=$steps ../../../reference/stage0/stage0.sh --unproved --target $machine-linux $optimize "$work/crates" "$work/program"
 
   code=$(number 2 3) data=$(number 3 3) size=$(number 3 5) all=$(number 3 6)
+  # The parts are taken from the file by their addresses.
+  for line in 1 2 3; do
+    [ "$(number $line 2)" = "$(number $line 3)" ] || { echo "error: the program isn't laid out as its file" >&2; exit 1; }
+  done
   entry=$(($(readelf -hW "$work/program" | awk '/Entry point/ { print $4 }')))
   cat > "$work/image.s" <<END
   .section .rattle.constants, "a"
-  .incbin "$work/program", 0, $(number 1 5)
+  .incbin "$work/program", 0, $(($(number 1 3) + $(number 1 5)))
   .section .rattle.code, "ax"
   .incbin "$work/program", $code, $(number 2 5)
   .section .rattle.data, "aw"
