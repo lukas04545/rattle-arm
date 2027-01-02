@@ -49,6 +49,14 @@ On a phone, an A142 with Android 16:
 
 Rattle is ahead in Calls because its compiler builds a few levels of a small recursive function into each other, which `rustc` doesn't. That is not a faster way to call. The ARM code of the loops in Checksum and Fractal is nearly the same as Rust's. Differences of some percent are noise.
 
+These tests use little of the library. Another program, run in QEMU, which is only a rough guide, took this many times as long as with Rust's library and allocator for musl, and gave the same results:
+
+| Hash map | Tree map | Vectors | Sorting | Text | Formatting | Boxes |
+|---|---|---|---|---|---|---|
+| 1.3 to 1.7 | 0.7 to 0.8 | 0.7 to 0.8 | 1.1 to 1.3 | 1.0 to 1.2 | 0.4 | 0.4 to 0.6 |
+
+The last two mostly show that musl's allocator is slow.
+
 ### Without LLVM
 
 On the same phone, when the app still had stage 0's plain code:

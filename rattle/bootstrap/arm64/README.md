@@ -47,6 +47,7 @@ A program makes x86-64's calls, and the assembler gives each one AArch64's numbe
 ## Limits
 
 - What [stage 0](../../reference/stage0/README.md) and [its backend](../BACKEND.md) leave out. This one also has square roots, rounding, `mul_add`, `is_nan` and casts between floats and integers, which the other lacks.
+- A program that needs the system calls in `std::os::linux` doesn't build. `std::time::Instant` is one that does.
 - Android's emulator on an x86-64 computer translates ARM's code, and its translator doesn't start these programs. Compile for `x86_64-linux` there.
 
 A program works with pages of 4 KiB and of 16 KiB, which some newer Android devices have.

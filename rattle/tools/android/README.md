@@ -107,7 +107,7 @@ The [runtime without Java](#without-androids-java):
 | 16 | x86-64 | The same, and the power key, text, a new display size, a longer time than the screen's timeout, and an app without root |
 | 11 | x86-64 | Drawing, touch and turning the screen, as adb's shell user |
 
-The rows about drawing, touch, Back and the runtime were all tried with the glue in Rattle.
+The rows about drawing, touch, Back and the runtime were all tried with the glue in Rattle. On ARM64, an ordinary app, text and an app with `--root` were tried again with the glue from LLVM.
 
 For the icon, a stand-in took the place of `su`, with SELinux permissive. Magisk and KernelSU are untested.
 
