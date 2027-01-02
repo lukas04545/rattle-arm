@@ -34,24 +34,24 @@ It doesn't measure how fast an app starts, draws or uses Android's services, nor
 
 ## Results
 
-No phone has run the code from LLVM yet. These are the lowest times on a server's x86-64 processor, with desktop Java, and with the IR for ARM compiled for x86-64:
+On a phone, an A142 with Android 16:
 
 | Microseconds | Rust | Java | Rattle |
 |---|---|---|---|
-| Calls | 39.8 | 59.5 | 7.1 |
-| Byte array | 65.8 | 77.2 | 61.4 |
-| Sorting | 362 | 378 | 323 |
-| Matrix | 5.5 | 11.6 | 5.3 |
-| Fractal | 201 | 187 | 199 |
-| Checksum | 90.6 | 82.3 | 111 |
-| Times as long as Rust, on average | 1 | 1.22 | 0.75 |
-| The same without Calls | 1 | 1.17 | 1.00 |
+| Calls | 96.0 | 47.5 | 11.4 |
+| Byte array | 129 | 129 | 129 |
+| Sorting | 317 | 419 | 293 |
+| Matrix | 12.6 | 33.9 | 11.6 |
+| Fractal | 321 | 435 | 320 |
+| Checksum | 130 | 132 | 129 |
+| Times as long as Rust, on average | 1 | 1.16 | 0.68 |
+| The same without Calls | 1 | 1.37 | 0.97 |
 
 Rattle is ahead in Calls because its compiler builds a few levels of a small recursive function into each other, which `rustc` doesn't. That is not a faster way to call. The ARM code of the loops in Checksum and Fractal is nearly the same as Rust's. Differences of some percent are noise.
 
 ### Without LLVM
 
-On a phone, an A142 with Android 16, when the app still had stage 0's plain code:
+On the same phone, when the app still had stage 0's plain code:
 
 | Microseconds | Rust | Java | Rattle |
 |---|---|---|---|
