@@ -133,7 +133,7 @@ impl Activity {
     }
 
     /// The activity ends. Its thread still reads the answer, so that pipe's other end stays open, and the
-    /// block stays. That is one file and 64 bytes for each time that the app is opened.
+    /// block stays. That is one file and 80 bytes for each time that the app is opened.
     fn close(&mut self) {
         let c = self.c;
         // Nothing of this process, which Android gave a Java runtime, is needed when another has the screen.

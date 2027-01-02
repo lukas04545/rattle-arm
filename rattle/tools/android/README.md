@@ -72,7 +72,7 @@ Programs are the same for both, and can show text or frames. What differs from a
 
 ## The glue
 
-`libmain.so` and `libscreen.so` are one Rattle program, [glue/src](glue/src/main.rt), which stage 0 compiles without a proof. [glue/build.sh](glue/build.sh) puts the finished executable into both files with its layout as it was, so the code runs from where Android loads it. It needs Clang, LLD and an `antt` ([building one](../../README.md#building-from-source)).
+`libmain.so` and `libscreen.so` are one Rattle program, [glue/src](glue/src/main.rt), which stage 0 compiles without a proof. [glue/build.sh](glue/build.sh) puts the finished executable into both files with its layout as it was, so the code runs from where Android loads it. For ARM, [LLVM makes the code](../../bootstrap/arm64/README.md#with-llvm). It needs Clang, LLD, `cargo`, `rustc` and an `antt` ([building one](../../README.md#building-from-source)).
 
 Some of it can't be Rattle, which has no assembly, and whose stage 0 can't call or be called by C. [glue/start-aarch64.S](glue/start-aarch64.S) and [glue/start-x86_64.S](glue/start-x86_64.S) do that in assembly:
 

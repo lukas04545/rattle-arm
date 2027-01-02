@@ -66,8 +66,8 @@ impl C {
     pub fn new(block: usize) -> C {
         unsafe {
             C {
-                // A function pointer of Rattle's points past a word that has the code's address.
-                call: core::mem::transmute::<usize, Call>(block + 16),
+                // A function pointer of Rattle's points past the code's address, which the block ends with.
+                call: core::mem::transmute::<usize, Call>(block + 80),
                 find: word_at(block + 16) as usize,
                 is_arm: word_at(block + 24) == 1,
             }

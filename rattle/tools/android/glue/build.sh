@@ -7,7 +7,7 @@
 #
 # Stage 0 compiles the Rattle program in src/, which is the same in both files. Clang assembles start-*.S, and LLD joins
 # the two. ANTT is an antt, and WORK a folder to keep stage 0's steps in, for an interrupted build to go on from. It
-# has to be a new one after a change to the source. The NDK isn't needed: Android's libraries are only named here.
+# has to be a new one after a change to the source. LLVM optimizes the program for AArch64 alone, which needs cargo and rustc. The NDK isn't needed: Android's libraries are only named here.
 
 set -euo pipefail
 output=$(realpath -m "${1:?no folder is given}")
@@ -41,9 +41,9 @@ stub() {
 number() { echo $(($(readelf -lW "$work/program" | awk -v line="$1" -v column="$2" '$1 == "LOAD" && ++n == line { print $column }'))); }
 
 for abi in arm64-v8a x86_64; do
-  if [ $abi = x86_64 ]; then machine=x86_64; else machine=aarch64; fi
+  if [ $abi = x86_64 ]; then machine=x86_64 optimize=; else machine=aarch64 optimize=--optimize; fi
   mkdir -p "$output/$abi"
-  WORK=$steps ../../../reference/stage0/stage0.sh --unproved --target $machine-linux "$work/crates" "$work/program"
+  WORK=$steps ../../../reference/stage0/stage0.sh --unproved --target $machine-linux $optimize "$work/crates" "$work/program"
 
   code=$(number 2 3) data=$(number 3 3) size=$(number 3 5) all=$(number 3 6)
   entry=$(($(readelf -hW "$work/program" | awk '/Entry point/ { print $4 }')))

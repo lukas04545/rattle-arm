@@ -34,7 +34,8 @@ rattle_call:
 // rbx is the block.
 fill:
   lea rax, [rip + rattle_call]
-  mov [rbx + 8], rax
+  mov [rbx + 64], rax
+  mov [rbx + 72], rax
   mov rax, [rip + dlsym@GOTPCREL]
   mov [rbx + 16], rax
   mov qword ptr [rbx + 24], 0
@@ -65,7 +66,7 @@ ANativeActivity_onCreate:
   sub rsp, 88
   mov r12, rdi
   mov edi, 1
-  mov esi, 64
+  mov esi, 80
   call calloc@PLT
   test rax, rax
   jz 9f
@@ -157,7 +158,7 @@ _start:
   call __libc_init@PLT
 
 main:
-  sub rsp, 72
+  sub rsp, 88
   mov rbx, rsp
   movsxd rdi, edi
   mov [rbx + 32], rdi

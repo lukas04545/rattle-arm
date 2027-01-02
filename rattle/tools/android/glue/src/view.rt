@@ -138,15 +138,14 @@ impl View {
         c.call(b"ANativeWindow_unlockAndPost\0", &[self.window]);
     }
 
-    fn copy(&self, to: usize, from: usize, bytes: usize) {
-        self.c.call(b"memcpy\0", &[to as u64, from as u64, bytes as u64]);
-    }
-
     fn draw_frame(&self, to: Buffer) {
         let width = smaller(self.width as usize, to.width);
         let height = smaller(self.height as usize, to.height);
+        // Looking the function up takes longer than copying a row.
+        let copy = self.c.need(0, b"memcpy\0");
         for y in 0..height {
-            self.copy(to.bits + y * to.stride * 4, self.pixels + y * self.width as usize * 4, width * 4);
+            let from = self.pixels + y * self.width as usize * 4;
+            self.c.at(copy, &[(to.bits + y * to.stride * 4) as u64, from as u64, width as u64 * 4]);
         }
     }
 
@@ -157,8 +156,9 @@ impl View {
         for x in 0..to.width {
             unsafe { set_half(to.bits + x * 4, BACKGROUND) };
         }
+        let copy = self.c.need(0, b"memcpy\0");
         for y in 1..to.height {
-            self.copy(to.bits + y * to.stride * 4, to.bits, to.width * 4);
+            self.c.at(copy, &[(to.bits + y * to.stride * 4) as u64, to.bits as u64, to.width as u64 * 4]);
         }
         let scale = text_scale(to.width);
         // The top is often behind the status bar or a camera.

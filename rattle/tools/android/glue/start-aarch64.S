@@ -6,37 +6,37 @@
 //
 // The program gets the address of a block of words:
 //   0  1 for libmain.so, 2 for libscreen.so
-//   1  rattle_call          2  dlsym           3  1 on AArch64
+//   1  nothing              2  dlsym           3  1 on AArch64
 //   4  the ANativeActivity, or the count of arguments
 //   5  a pipe that wakes the program, or the arguments
 //   6  a pipe that answers  7  the first of the callbacks, 16 bytes apart
+//   8  rattle_call          9  rattle_call
+// A function pointer of Rattle's points past its function's address: by 16 bytes here, where LLVM makes the code, and by
+// 8 on x86-64. So one that points past the block works for both.
 
   .text
 
-// rattle_call(function, arguments, float): a Rattle function, by the convention of bootstrap/arm64. Its stack
-// pointer is x13, and `sp` is unused. The arguments are 12 words and what goes in x8. The result in d0
-// goes to `float`.
+// rattle_call(function, arguments, float): a Rattle function, which LLVM calls like one of C. The arguments are 12 words
+// and what goes in x8. The result in d0 goes to `float`.
   .p2align 4
 rattle_call:
-  sub x16, x13, #64
-  and x16, x16, #-16
-  mov sp, x16
-  stp x13, x14, [sp, #32]
-  stp x11, x30, [sp, #48]
-  ldp x0, x1, [x15, #64]
-  stp x0, x1, [sp]
-  ldp x0, x1, [x15, #80]
-  stp x0, x1, [sp, #16]
-  ldr x8, [x15, #96]
-  ldp x0, x1, [x15]
-  ldp x2, x3, [x15, #16]
-  ldp x4, x5, [x15, #32]
-  ldp x6, x7, [x15, #48]
-  blr x19
-  ldp x13, x14, [sp, #32]
-  ldp x11, x30, [sp, #48]
-  str d0, [x11]
-  mov x9, x0
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  str x2, [sp, #16]
+  mov x16, x0
+  mov x9, x1
+  ldp q0, q1, [x9, #64]
+  stp q0, q1, [sp, #-32]!
+  ldr x8, [x9, #96]
+  ldp x0, x1, [x9]
+  ldp x2, x3, [x9, #16]
+  ldp x4, x5, [x9, #32]
+  ldp x6, x7, [x9, #48]
+  blr x16
+  ldr x9, [x29, #16]
+  str d0, [x9]
+  mov sp, x29
+  ldp x29, x30, [sp], #32
   ret
 
 // Fills in what both files have in common. x19 is the block.
@@ -44,7 +44,8 @@ fill:
   adr x0, rattle_call
   adrp x1, :got:dlsym
   ldr x1, [x1, :got_lo12:dlsym]
-  stp x0, x1, [x19, #8]
+  str x1, [x19, #16]
+  stp x0, x0, [x19, #64]
   mov x0, #1
   str x0, [x19, #24]
   ret
@@ -75,7 +76,7 @@ ANativeActivity_onCreate:
   stp x19, x20, [sp, #16]
   mov x20, x0
   mov x0, #1
-  mov x1, #64
+  mov x1, #80
   bl calloc
   cbz x0, 9f
   mov x19, x0
@@ -165,7 +166,7 @@ _start:
   bl __libc_init
 
 main:
-  sub sp, sp, #64
+  sub sp, sp, #80
   mov x19, sp
   stp x0, x1, [x19, #32]
   stp xzr, xzr, [x19, #48]
