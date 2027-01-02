@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's routines, which are the plain build's, as bytes and references to symbols.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use
+    FirstLocal, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart, WordLow,
+    contents-Contents as Kinds, relocation-Relocation as Relocation, symbol-Marker as Marker,
+    symbol-Symbol as Symbol
+from RattleMini.Flow.Writing use Tokens, invalid, numeral, token, ◌then◌
+from RattleMini.Program use usual_config
+from RattleMini.Runtime use runtime_definitions
+from RattleMini.Survey use decimal, routine_text
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+marker_name : Marker → String
+marker_name Marker.LoadAddress = "LoadAddress"
+marker_name PointersStart = "PointersStart"
+marker_name PointersEnd = "PointersEnd"
+marker_name LocalsStart = "LocalsStart"
+marker_name FirstLocal = "FirstLocal"
+marker_name LocalsEnd = "LocalsEnd"
+marker_name LocalsAlign = "LocalsAlign"
+
+-- The one static is the program's arguments.
+symbol_tokens : Symbol → Tokens
+symbol_tokens (Symbol.Function _) = token "main"
+symbol_tokens (Symbol.Runtime routine) = token (routine_text routine)
+symbol_tokens (Symbol.Marker it) = token (marker_name it)
+symbol_tokens (Symbol.Static id) = elim (eqb id 2001) [ true ↦ token "inputs" | false ↦ invalid ]
+symbol_tokens _ = invalid
+
+byte_tokens : List ℕ → Tokens
+byte_tokens [] rest = rest
+byte_tokens (first ∷ more) rest = decimal first ∷ byte_tokens more rest
+
+reference_tokens : List (Relocation Symbol) → Tokens
+reference_tokens [] = token "end"
+reference_tokens (record { offset = offset; field = WordLow; target = target } ∷ more) =
+    numeral offset then symbol_tokens target then reference_tokens more
+reference_tokens _ = invalid
+
+definitions_tokens : List Definition → Tokens
+definitions_tokens [] rest = rest
+definitions_tokens (first ∷ more) rest = elim first.contents [
+  | Kinds.Code code ↦
+      (token "routine"
+        then symbol_tokens (symbol_of first)
+        then byte_tokens code.bytes
+        then token "end"
+        then reference_tokens code.relocations)
+        (definitions_tokens more rest)
+  | other ↦
+      (token "room"
+        then symbol_tokens (symbol_of first)
+        then numeral (size_of other)
+        then numeral (align_of other))
+        (definitions_tokens more rest)
+]
+
+pub routines : List String
+routines =
+    elim (runtime_definitions (λ _. true) (Symbol.Function 0) usual_config.stack_size) [
+      | some it ↦ definitions_tokens it []
+      | none ↦ invalid []
+    ]

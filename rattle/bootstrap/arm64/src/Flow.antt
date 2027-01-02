@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program as tokens, which `../llvm` turns into LLVM's IR. This is for the optimizing build alone.
+--
+-- Generic code is specialized, and types are laid out, by the modules that the plain build uses too.
+-- Each construct is a name and then its parts, so no brackets are needed. An item is one token.
+
+pub mod Writing
+pub mod Floats
+pub mod Bodies
+pub mod Routines
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, zeros
+from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
+from Rattle.object.types use contents-Contents as Kinds
+from RattleLanguage.Options use bind
+from RattleMini.Flow.Bodies use function_tokens
+from RattleMini.Flow.Writing use Tokens, item_token, numeral, token, ◌then◌
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Program use anywhere
+from RattleMini.Source use Source
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+byte_tokens : List ℕ → Tokens
+byte_tokens [] rest = rest
+byte_tokens (first ∷ more) rest = numeral first (byte_tokens more rest)
+
+chunk_tokens : List Chunk → Tokens
+chunk_tokens [] = token "end"
+chunk_tokens (literal bytes ∷ more) =
+    token "bytes" then byte_tokens bytes then token "end" then chunk_tokens more
+chunk_tokens (zeros size ∷ more) = token "zeros" then numeral size then chunk_tokens more
+chunk_tokens (pointer item addend ∷ more) =
+    token "pointer" then item_token item then numeral addend then chunk_tokens more
+
+missing : Item → Tokens
+missing item = token "missing" then item_token item
+
+datum_tokens : Item → Option Datum → Tokens
+datum_tokens item none = missing item
+datum_tokens item (some it) =
+    token (elim it.is_writable [ true ↦ "variable" | false ↦ "constant" ])
+    then item_token item
+    then numeral it.align
+    then chunk_tokens it.chunks
+
+mod _ (source : Source) where
+  item_tokens : Item → Tokens
+  item_tokens (function_item it) = elim (source.functions it.id) [
+    | some f ↦ function_tokens source.declarations f it
+    | none ↦ missing (function_item it)
+  ]
+  item_tokens (descriptor_item it) =
+      datum_tokens (descriptor_item it) (some (descriptor_datum it))
+  item_tokens (table_item it) = datum_tokens (table_item it) (table_datum source.declarations it)
+  item_tokens (static_item id) =
+      datum_tokens (static_item id)
+        (bind (source.statics id) (static_datum source.declarations (λ _. true) anywhere))
+  item_tokens (local_item id) = elim (local_contents source.declarations id) [
+    | some (Kinds.ThreadLocal size align) ↦
+        token "local" then item_token (local_item id) then numeral size then numeral align
+    | _ ↦ missing (local_item id)
+  ]
+  item_tokens (routine_item _) = λ rest. rest
+
+  pub flow : List Item → List String
+  flow [] = []
+  flow (first ∷ rest) = item_tokens first (flow rest)

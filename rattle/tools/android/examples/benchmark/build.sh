@@ -21,7 +21,8 @@ cd "$(dirname "$0")"
 root=$PWD/../../../..
 
 abi=${ABI:-arm64-v8a}
-if [ "$abi" = x86_64 ]; then machine=x86_64; else machine=aarch64; fi
+# Only the backend for AArch64 can optimize.
+if [ "$abi" = x86_64 ]; then machine=x86_64 optimize=; else machine=aarch64 optimize=--optimize; fi
 rust() {
   rustc --edition 2024 -C opt-level=3 -C panic=abort -C strip=symbols -C linker=rust-lld --target $machine-unknown-linux-musl "$@"
 }
@@ -31,7 +32,7 @@ core $root/library/core/src/lib.rt
 os $root/bootstrap/arm64/system/src/lib.rt
 benchmark $PWD/src/main.rt os
 END
-WORK=$steps "$root/reference/stage0/stage0.sh" --unproved --target $machine-linux "$work/crates" "$work/rattle"
+WORK=$steps "$root/reference/stage0/stage0.sh" --unproved --target $machine-linux $optimize "$work/crates" "$work/rattle"
 
 # rustc has no `dialect` attribute, and no `u8` as main's result.
 sed -E 's/^#!\[dialect\(Rust\)\]$//; s/^fn main\(\) -> u8 \{/fn main() -> std::process::ExitCode { status().into() }\nfn status() -> u8 {/' \

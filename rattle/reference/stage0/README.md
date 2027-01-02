@@ -16,7 +16,7 @@ END
 reference/stage0/stage0.sh --unproved crates ./app
 ```
 
-With `--target aarch64-linux` after `--unproved`, [another backend](../../bootstrap/arm64/README.md) writes an executable for 64-bit ARM, about which nothing is proved.
+With `--target aarch64-linux` after `--unproved`, [another backend](../../bootstrap/arm64/README.md) writes an executable for 64-bit ARM, about which nothing is proved. `--optimize` after that has LLVM make the code.
 
 Each line of `crates` has a crate's name, its root file relative to that list, and the earlier crates that it uses. The first is `core`. The last has `main`, which returns a `u8` or an `ExitCode`.
 

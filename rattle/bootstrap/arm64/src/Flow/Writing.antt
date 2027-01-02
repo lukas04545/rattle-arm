@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tokens for words and commands.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.Item use Item
+from RattleMini.Survey use decimal, item_text
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Binary, Command, Half, Unary, Word, above, address_of, below, binary, branch, choose,
+    compare_bytes, copy, fill_bytes, load, long_quotient, long_remainder, move_bytes, number, skip,
+    spread, store, store_long, thread_pointer, unary, ◌⨾◌
+from std.List use List, ◌∷◌
+
+-- It puts tokens before the others.
+abbrev pub Tokens : Type 0
+Tokens = List String → List String
+
+infixr 20 ◌then◌
+pub ◌then◌ : Tokens → Tokens → Tokens
+(first then second) rest = first (second rest)
+
+pub nothing : Tokens
+nothing rest = rest
+
+pub token : String → Tokens
+token text rest = text ∷ rest
+
+pub numeral : ℕ → Tokens
+numeral n = token (decimal n)
+
+pub item_token : Item → Tokens
+item_token item = token (item_text item)
+
+-- A function with this anywhere isn't compiled.
+pub invalid : Tokens
+invalid = token "invalid"
+
+pub width_token : Width → Tokens
+width_token Bits8 = token "8"
+width_token Bits16 = token "16"
+width_token Bits32 = token "32"
+width_token Bits64 = token "64"
+
+pub unary_tokens : Unary → Tokens
+unary_tokens (Words.zero_extend w) = token "zero_extend" then width_token w
+unary_tokens (Words.sign_extend_from w) = token "sign_extend" then width_token w
+unary_tokens Words.leading_zeros = token "leading_zeros"
+unary_tokens Words.trailing_zeros = token "trailing_zeros"
+unary_tokens Words.count_ones = token "count_ones"
+
+pub binary_name : Binary → String
+binary_name Words.add = "add"
+binary_name Words.subtract = "subtract"
+binary_name Words.multiply = "multiply"
+binary_name Words.multiply_high = "multiply_high"
+binary_name Words.divide = "divide"
+binary_name Words.remainder = "remainder"
+binary_name Words.and = "and"
+binary_name Words.or = "or"
+binary_name Words.xor = "xor"
+binary_name Words.shift_left = "shift_left"
+binary_name Words.shift_right = "shift_right"
+binary_name Words.shift_right_signed = "shift_right_signed"
+binary_name Words.is_equal = "is_equal"
+binary_name Words.is_below = "is_below"
+binary_name Words.is_less = "is_less"
+
+pub half_token : Half → Tokens
+half_token Words.low = token "low"
+half_token Words.high = token "high"
+
+pub word_tokens : Word → Tokens
+word_tokens (number n) = token "number" then numeral (n % 2 ^ 64)
+word_tokens (below depth) = token "below" then numeral depth
+word_tokens (above _) = invalid
+word_tokens (address_of item) = token "address_of" then item_token item
+word_tokens thread_pointer = token "thread_pointer"
+word_tokens (load w address) = token "load" then width_token w then word_tokens address
+word_tokens (unary op a) = unary_tokens op then word_tokens a
+word_tokens (binary op a b) = token (binary_name op) then word_tokens a then word_tokens b
+word_tokens (choose test a b) =
+    token "choose" then word_tokens test then word_tokens a then word_tokens b
+word_tokens (long_quotient half a b c d) =
+    token "long_quotient"
+    then half_token half
+    then word_tokens a
+    then word_tokens b
+    then word_tokens c
+    then word_tokens d
+word_tokens (long_remainder half a b c d) =
+    token "long_remainder"
+    then half_token half
+    then word_tokens a
+    then word_tokens b
+    then word_tokens c
+    then word_tokens d
+word_tokens (compare_bytes a b count) =
+    token "compare_bytes" then word_tokens a then word_tokens b then word_tokens count
+
+pub command_tokens : Command → Tokens
+command_tokens skip = token "skip"
+command_tokens (first ⨾ rest) = token "then" then command_tokens first then command_tokens rest
+command_tokens (branch test a b) =
+    token "if" then word_tokens test then command_tokens a then command_tokens b
+command_tokens (store w to a) =
+    token "store" then width_token w then word_tokens to then word_tokens a
+command_tokens (store_long to a b) =
+    token "store_long" then word_tokens to then word_tokens a then word_tokens b
+command_tokens (copy size to from) =
+    token "copy" then numeral size then word_tokens to then word_tokens from
+command_tokens (move_bytes to from count) =
+    token "move_bytes" then word_tokens to then word_tokens from then word_tokens count
+command_tokens (fill_bytes to byte count) =
+    token "fill_bytes" then word_tokens to then word_tokens byte then word_tokens count
+command_tokens (spread to size count) =
+    token "spread" then word_tokens to then numeral size then numeral count

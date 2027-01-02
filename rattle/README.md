@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. An [unproved backend](bootstrap/arm64/README.md) for the slow stage 0 compiler makes programs for 64-bit ARM, and [a tool](tools/android/README.md) packs and installs those as Android apps. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle only supports x86-64 Linux. An [unproved backend](bootstrap/arm64/README.md) for the stage 0 compiler makes programs for 64-bit ARM, by way of LLVM if they have to be fast, and [a tool](tools/android/README.md) packs and installs those as Android apps. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 

@@ -20,6 +20,7 @@ rm -rf $out.new
 mkdir -p $out.new
 cp -rs "$PWD/$from/src" $out.new/src
 (cd $here/src && find . -name '*.antt') | while read -r module; do
+  mkdir -p "$(dirname "$out.new/src/$module")"
   ln -sfn "$PWD/$here/src/$module" "$out.new/src/$module"
 done
 
@@ -37,6 +38,10 @@ adapt Linker/Header.antt 5 's/\[ 3, 62 \]  -- position-independent, for x86-64/[
   s/\b4096\b/16384/'
 adapt Linker/Directory.antt 5 '/LocalsAlign/! s/\b4096\b/16384/g'
 adapt Linker.antt 1 's/8 \* 4096/8 * 16384/'
+
+
+# The modules that only the optimizing build runs.
+adapt Lib.antt 1 '$a pub mod Flow'
 
 sed 's|"\.\./\.\./|"../../../|' $from/antt-project.json > $out.new/antt-project.json
 

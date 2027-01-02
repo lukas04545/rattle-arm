@@ -1,0 +1,348 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's body, with its generic arguments known. This is `Control`, with tokens for code.
+--
+-- Places in the frame still go by their depth. `frame` and `slot` say which of them are one object.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Instructions use Bits64, Width
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, Function, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty,
+    abort, add, arm, assign, atomic_load, atomic_store, bit_and, bit_nand, bit_or, bit_xor, block,
+    call, compare_exchange, constant, copy, exit, fence, fetch, function, intrinsic, label,
+    local_types, loop, map_pages, max, method, min, otherwise, remap_pages, return, skip, spawn,
+    sub, swap, switch, system_call, unmap_pages, unreachable, wait, wake, with_storage,
+    with_witness, known, strict, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Callee, is_signed, width
+from RattleMini.Control use bits_of, is_one_of, plan_for, routine_named, trap_for
+from RattleMini.Flow.Floats use float_tokens
+from RattleMini.Flow.Writing use
+    Tokens, command_tokens, invalid, item_token, nothing, numeral, token, width_token, word_tokens,
+    ◌then◌
+from RattleMini.Frames use Home, Plan, result_depth
+from RattleMini.Item use Item, function_item, routine_item
+from RattleMini.Objects use alignment, as_integer, object, size, width_for
+use RattleMini.Operands
+from RattleMini.Numbers use Number
+from RattleMini.Program use anywhere
+use RattleMini.Simple
+from RattleMini.Statements.Calls use is_word
+from RattleMini.Survey use routine_text
+from RattleMini.Words use Word, below, load, number, subtract
+use RattleMini.Words as Words
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Values that are passed
+
+-- How a value goes to a function and back: as a pointer, as so many bits, or as its address.
+pub kind_token : Concrete → Tokens
+kind_token (scalar Ty.raw_pointer) = token "pointer"
+kind_token (scalar Ty.non_null) = token "pointer"
+kind_token ty = elim (is_word ty) [
+  | true ↦ elim (as_integer ty) [ some own ↦ numeral (width own) | none ↦ token "64" ]
+  | false ↦ token "memory"
+]
+
+pub home_tokens : Home → Tokens
+home_tokens home = numeral home.depth then numeral home.size then kind_token home.type
+
+-- A word goes to this local, which has room for only its own bytes.
+pub set_home : Home → Tokens → Tokens
+set_home home value = token "set" then home_tokens home then value
+
+pub or_invalid : Option Tokens → Tokens
+or_invalid (some it) = it
+or_invalid none = invalid
+
+pub joined : List Tokens → Tokens
+joined [] = nothing
+joined (first ∷ rest) = first then joined rest
+
+-- Statements that follow each other.
+pub in_sequence : List Tokens → Tokens
+in_sequence [] = token "skip"
+in_sequence (first ∷ rest) = token "then" then first then in_sequence rest
+
+mod _ (context : Context) (plan : Plan) where
+  -- A value of no bytes is 0, and a float is its bits.
+  pub value_of : Operand → Option Word
+  value_of (constant ty bits) =
+      bind (concrete context ty) λ own. only_if (is_word own) (number (bits % 2 ^ 64))
+  value_of (copy local) = bind (plan.home local) λ home.
+      bind (only_if (is_word home.type) tt) λ _. elim (as_integer home.type) [
+        | some _ ↦ Operands.read_word context plan anywhere (copy local)
+        | none ↦ some (number 0)
+      ]
+
+  pub value_tokens : Operand → Option Tokens
+  value_tokens a = bind (value_of a) λ it. some (word_tokens it)
+
+  pub routine_tokens :
+      Runtime → List Operand → (more : List ℕ) → (result : Home) → Option Tokens
+  routine_tokens routine operands more result = bind (traverse value_tokens operands) λ values. some (
+      token "routine"
+      then token (routine_name routine)
+      then numeral (length operands + length more)
+      then joined values
+      then joined_numbers more
+      then home_tokens result)
+    where
+      joined_numbers : List ℕ → Tokens
+      joined_numbers [] = nothing
+      joined_numbers (first ∷ rest) = token "number" then numeral first then joined_numbers rest
+
+      routine_name : Runtime → String
+      routine_name it = routine_text it
+
+  -- ---- Atomics
+
+  pub atomic_width : Ty → Option Width
+  atomic_width ty = bind (concrete context ty >>= as_integer) λ own. width_for (width own / 8)
+
+  pub has_sign : Ty → Option Bool
+  has_sign ty = bind (concrete context ty >>= as_integer) λ own. some (is_signed own)
+
+  pub by_sign : (if_signed if_unsigned : String) → Bool → String
+  by_sign if_signed _ true = if_signed
+  by_sign _ if_unsigned false = if_unsigned
+
+  pub fetch_name : BinaryOp → (is_signed : Bool) → Option String
+  fetch_name (add wrapping) _ = some "add"
+  fetch_name (sub wrapping) _ = some "sub"
+  fetch_name bit_and _ = some "and"
+  fetch_name bit_or _ = some "or"
+  fetch_name bit_xor _ = some "xor"
+  fetch_name bit_nand _ = some "nand"
+  fetch_name (min strict) signed = some (by_sign "min" "umin" signed)
+  fetch_name (max strict) signed = some (by_sign "max" "umax" signed)
+  fetch_name _ _ = none
+
+  pub update_tokens : (name : String) → Ty → (pointer new : Operand) → Home → Option Tokens
+  update_tokens name ty pointer new home = do
+    w ← atomic_width ty
+    address ← value_tokens pointer
+    it ← value_tokens new
+    some (
+        set_home home (token "atomic_update" then token name then width_token w then address then it))
+
+  -- ---- Statements that no command can do
+
+  pub intrinsic_tokens : Intrinsic → List Operand → Home → Option Tokens
+  intrinsic_tokens map_pages [ a ] home = routine_tokens Runtime.MapPages [ a ] [] home
+  intrinsic_tokens unmap_pages [ a, b ] home = routine_tokens Runtime.UnmapPages [ a, b ] [] home
+  intrinsic_tokens remap_pages [ a, b, c ] home =
+      routine_tokens Runtime.RemapPages [ a, b, c ] [] home
+  intrinsic_tokens spawn [ a, b, c ] home = routine_tokens Runtime.Spawn [ a, b, c ] [] home
+  intrinsic_tokens wait [ a, b ] home = routine_tokens Runtime.Wait [ a, b ] [ 0, 0 ] home
+  intrinsic_tokens wait [ a, b, c ] home =
+      routine_tokens Runtime.Wait [ a, b, constant Ty.bool 1, c ] [] home
+  intrinsic_tokens wake [ a ] home = routine_tokens Runtime.Wake [ a ] [ 2 ^ 32 - 1 ] home
+  intrinsic_tokens wake [ a, b ] home = routine_tokens Runtime.Wake [ a, b ] [] home
+  intrinsic_tokens (system_call name) operands home =
+      routine_tokens (routine_named name) (take 6 operands) [] home
+  intrinsic_tokens (atomic_load _ ty) [ a ] home = do
+    w ← atomic_width ty
+    address ← value_tokens a
+    some (set_home home (token "atomic_load" then width_token w then address))
+  intrinsic_tokens (atomic_store _ ty) [ a, b ] _ = do
+    w ← atomic_width ty
+    address ← value_tokens a
+    it ← value_tokens b
+    some (token "atomic_store" then width_token w then address then it)
+  intrinsic_tokens (swap _ ty) [ a, b ] home = update_tokens "xchg" ty a b home
+  intrinsic_tokens (compare_exchange _ ty) [ a, b, c ] home = do
+    w ← atomic_width ty
+    address ← value_tokens a
+    old ← value_tokens b
+    it ← value_tokens c
+    some (set_home home (token "atomic_exchange" then width_token w then address then old then it))
+  intrinsic_tokens (fetch op _ ty) [ a, b ] home =
+      bind (has_sign ty) λ signed. bind (fetch_name op signed) λ name. update_tokens name ty a b home
+  intrinsic_tokens fence [] _ = some (token "fence")
+  intrinsic_tokens _ _ _ = none
+
+  pub special : Rvalue → Home → Option Tokens
+  special (intrinsic name operands) home = intrinsic_tokens name operands home
+  special rvalue home =
+      bind (float_tokens context value_tokens rvalue) λ value. some (set_home home value)
+
+  pub simply : Statement → (Unit {0} → Option Tokens) → Tokens
+  simply statement other = elim (Simple.simple context plan anywhere statement) [
+    | some command ↦ command_tokens command
+    | none ↦ or_invalid (other tt)
+  ]
+
+  -- ---- Calls
+
+  -- The code's address is two words before what a pointer to a function points to.
+  pub target_of : FunctionRef → Option Word
+  target_of (function id arguments) =
+      Operands.callee_code context plan anywhere (function id arguments)
+  target_of (method (known witness) trait index more) =
+      Operands.callee_code context plan anywhere (method (known witness) trait index more)
+  target_of name =
+      bind (Operands.callee_pointer context plan anywhere name)
+        λ it. some (load Bits64 (Words.binary subtract it (number 16)))
+
+  -- The arguments, after what stores the constants among them that go by address below `top`.
+  abbrev pub Laid : Type 0
+  Laid = List Tokens × List Tokens
+
+  pub lay : List Operand → (top : ℕ) → Option Laid
+  lay [] _ = some ([], [])
+  lay (first ∷ rest) top = elim (value_of first) [
+    | some it ↦ do
+      ty ← Operands.type_of context plan anywhere first
+      later ← lay rest top
+      some (later.0, (kind_token ty then word_tokens it) ∷ later.1)
+    | none ↦ elim first [
+      | copy local ↦ do
+        home ← plan.home local
+        later ← lay rest top
+        some (later.0, (token "memory" then word_tokens (below home.depth)) ∷ later.1)
+      | constant ty bits ↦ do
+        own ← concrete context ty
+        bytes ← size context.declarations own
+        align ← alignment context.declarations own
+        let depth = top + padded bytes
+        writes ← Operands.write context plan anywhere (constant ty bits) (object (below depth) own)
+        later ← lay rest depth
+        some (
+          (token "slot" then numeral depth then numeral bytes then numeral align)
+          ∷ command_tokens writes
+          ∷ later.0,
+          (token "memory" then word_tokens (below depth)) ∷ later.1)
+    ]
+  ]
+
+  pub call_tokens : (to : ℕ) → FunctionRef → List Operand → (top : ℕ) → Option Tokens
+  call_tokens to name arguments top = do
+    home ← plan.home to
+    target ← target_of name
+    laid ← lay arguments top
+    some (
+        in_sequence
+          (append laid.0
+            [ token "call"
+              then word_tokens target
+              then numeral (length arguments)
+              then joined laid.1
+              then home_tokens home ]))
+
+mod _ (context : Context) (plan : Plan) (result : Concrete) where
+  pub return_tokens : Operand → Option Tokens
+  return_tokens a = elim (is_word result) [
+    | true ↦ bind (value_tokens context plan a) λ it. some (token "return" then it)
+    | false ↦
+        bind
+          (Operands.write context plan anywhere a
+            (object (load Bits64 (below result_depth)) result))
+          λ writes. some (token "then" then command_tokens writes then token "return_nothing")
+  ]
+
+  mutual
+    pub run_statement : Statement → (top : ℕ) → Tokens
+    run_statement (assign to rvalue) _ =
+        simply context plan (assign to rvalue)
+          λ _. bind (plan.home to) λ home. special context plan rvalue home
+    run_statement (call to name arguments) top =
+        or_invalid (call_tokens context plan to name arguments top)
+    run_statement (with_storage pointer ty body) top = or_invalid do
+      home ← plan.home pointer
+      own ← concrete context ty
+      bytes ← size context.declarations own
+      align ← alignment context.declarations own
+      let depth = top + padded bytes
+      some (
+          token "then"
+          then token "slot"
+          then numeral depth
+          then numeral bytes
+          then numeral align
+          then token "then"
+          then set_home home (word_tokens (below depth))
+          then run_body body depth)
+    run_statement (with_witness _ _ _ _ _) _ =
+        token "trap" then token (routine_text Runtime.Overflow)
+    run_statement (Statement.cond condition on_true on_false) top =
+        elim (Operands.read context plan anywhere condition) [
+          | some test ↦
+              token "if"
+              then word_tokens test.low
+              then run_body on_true top
+              then run_body on_false top
+          | none ↦ invalid
+        ]
+    run_statement (switch a arms) top =
+        elim (bits_of anywhere context plan result a) [
+          | some bits ↦ run_arms arms bits.0 bits.1 top
+          | none ↦ invalid
+        ]
+    run_statement (block body) top = token "block" then run_body body top
+    run_statement (loop body) top = token "loop" then run_body body top
+    run_statement (exit depth) _ = token "exit" then numeral depth
+    run_statement (return a) _ = or_invalid (return_tokens a)
+    run_statement (label _) _ = token "skip"
+    run_statement (abort kind) _ = token "trap" then trap_token (trap_for kind)
+      where
+        trap_token : Item → Tokens
+        trap_token (routine_item it) = token (routine_text it)
+        trap_token _ = invalid
+    run_statement unreachable _ = token "unreachable"
+    run_statement statement _ = simply context plan statement λ _. none
+
+    pub run_body : Body → (top : ℕ) → Tokens
+    run_body skip _ = token "skip"
+    run_body (first ⨾ rest) top = elim (late_method first) [
+      | some _ ↦ token "trap" then token (routine_text Runtime.Overflow)
+      | none ↦ token "then" then run_statement first top then run_body rest top
+    ]
+
+    pub run_arms : Arms → (is_long : Bool) → Number → (top : ℕ) → Tokens
+    run_arms (otherwise body) _ _ top = run_body body top
+    run_arms (arm keys body rest) is_long bits top =
+        token "if"
+        then word_tokens (is_one_of is_long bits keys)
+        then run_body body top
+        then run_arms rest is_long bits top
+
+-- ---- Functions
+
+homes_from : Plan → (fuel index : ℕ) → Tokens
+homes_from _ zero _ = token "end"
+homes_from plan (suc fuel) index = elim (plan.home index) [
+  | some home ↦ home_tokens home then homes_from plan fuel (suc index)
+  | none ↦ token "end"
+]
+
+body_tokens : Declarations → Function → Callee → Option Tokens
+body_tokens declarations f callee = do
+  context ← context_of declarations f callee.generic_args
+  _ ← only_if (all is_some context.environment) tt
+  result ← concrete context f.result
+  _ ← size declarations result
+  plan ← plan_for context f
+  some (
+      numeral (length f.parameters)
+      then kind_token result
+      then homes_from plan (length (local_types f)) 0
+      then run_body context plan result f.body plan.homes_end)
+
+pub function_tokens : Declarations → Function → Callee → Tokens
+function_tokens declarations f callee =
+    token "function"
+    then item_token (function_item callee)
+    then or_invalid (body_tokens declarations f callee)
+    then token "done"

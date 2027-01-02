@@ -2,10 +2,11 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# stage0.sh --unproved [--target TARGET] CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
+# stage0.sh --unproved [--target TARGET] [--optimize] CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
 #
 # TARGET is x86_64-linux, the default, or aarch64-linux, whose backend has no proof. Both compile the same
-# MIR, so a run for one can go on from the WORK of a run for the other.
+# MIR, so a run for one can go on from the WORK of a run for the other. With --optimize, which is for aarch64-linux alone,
+# LLVM makes the code.
 # Each line of the file CRATES has a crate's name, its root file and the earlier crates that it uses.
 # The first is core, and the last has main. antt reads no files, and frees no memory while it
 # evaluates. So each step is a process, which prints a module for later ones.
@@ -28,6 +29,9 @@ case $target in
   *) echo "error: the target $target is neither x86_64-linux nor aarch64-linux" >&2; exit 2 ;;
 esac
 export target
+optimize=
+if [ "${1:-}" = --optimize ]; then optimize=1; shift; fi
+if [ "$optimize" ] && [ $target != aarch64-linux ]; then echo "error: --optimize needs --target aarch64-linux" >&2; exit 2; fi
 
 here=$(dirname "$(realpath "$0")") manifest=$(realpath "$1") output=$(realpath "$2")
 rm -f "$output"
@@ -206,7 +210,7 @@ echo "program_of $limits BuiltIn Definers $(cat Main) (λ id. $(search 0 $((${#c
 { grep -oh 'of_static record {id = [0-9]*' src/Mir*.antt || [ $? = 1 ]; } |
   awk '{ print NR * 7919 % 10007, $NF }' | sort -n | cut -d' ' -f2 > statics
 
-"$here/../../bootstrap/assemble.sh" made
+if [ "$optimize" ]; then "$here/../../bootstrap/arm64/optimize.sh" made; else "$here/../../bootstrap/assemble.sh" made; fi
 
 # The functions that weren't compiled. One whose MIR faults would leave the theorem with nothing to say.
 rm -f Uncompiled

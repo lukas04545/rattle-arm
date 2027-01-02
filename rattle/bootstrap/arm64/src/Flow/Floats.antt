@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Expressions on floats, and casts from and to them. A float is a word with its bits.
+
+from Prim.Native.String use String
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Arithmetic use
+    Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Rvalue, Ty, UnaryOp, add, binary, cast, div, eq, ge, gt, is_nan, le, lt, mul,
+    mul_add, ne, rounding_cast, saturating_cast, sqrt, sub, to_whole, truncating_cast, unary
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Flow.Writing use Tokens, numeral, token, ◌then◌
+from RattleMini.Statements.Floats use format_of, short_type
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+
+pub format_token : Format → Tokens
+format_token binary32 = token "float"
+format_token binary64 = token "double"
+
+pub sign_token : Bool → Tokens
+sign_token true = token "signed"
+sign_token false = token "unsigned"
+
+pub binary_name : BinaryOp → Option String
+binary_name (add _) = some "float_add"
+binary_name (sub _) = some "float_sub"
+binary_name (mul _) = some "float_mul"
+binary_name (div _) = some "float_div"
+binary_name eq = some "float_eq"
+binary_name ne = some "float_ne"
+binary_name lt = some "float_lt"
+binary_name le = some "float_le"
+binary_name gt = some "float_gt"
+binary_name ge = some "float_ge"
+binary_name _ = none
+
+pub rounding_name : Rounding → String
+rounding_name toward_zero = "float_trunc"
+rounding_name toward_negative = "float_floor"
+rounding_name toward_positive = "float_ceil"
+rounding_name ties_away = "float_round"
+rounding_name ties_even = "float_roundeven"
+
+pub unary_name : UnaryOp → Option String
+unary_name (sqrt _) = some "float_sqrt"
+unary_name (to_whole _ way) = some (rounding_name way)
+unary_name is_nan = some "float_is_nan"
+unary_name _ = none
+
+mod _ (context : Context) (value : Operand → Option Tokens) where
+  pub to_a_float : (from to : Ty) → Operand → Option Tokens
+  to_a_float from to a = do
+    old ← concrete context from
+    new ← concrete context to >>= format_of
+    it ← value a
+    elim (format_of old) [
+      | some format ↦
+          some (token "float_cast" then format_token format then format_token new then it)
+      | none ↦ bind (short_type old) λ ty. some (
+          token "float_from"
+          then sign_token (is_signed ty)
+          then numeral (width ty)
+          then format_token new
+          then it)
+    ]
+
+  pub to_an_integer : (from to : Ty) → Operand → Option Tokens
+  to_an_integer from to a = do
+    format ← concrete context from >>= format_of
+    ty ← concrete context to >>= short_type
+    it ← value a
+    some (
+        token "float_to"
+        then sign_token (is_signed ty)
+        then numeral (width ty)
+        then format_token format
+        then it)
+
+  pub float_tokens : Rvalue → Option Tokens
+  float_tokens (binary op ty a b) = do
+    format ← concrete context ty >>= format_of
+    name ← binary_name op
+    x ← value a
+    y ← value b
+    some (token name then format_token format then x then y)
+  float_tokens (unary op ty a) = do
+    format ← concrete context ty >>= format_of
+    name ← unary_name op
+    x ← value a
+    some (token name then format_token format then x)
+  float_tokens (mul_add _ ty a b c) = do
+    format ← concrete context ty >>= format_of
+    x ← value a
+    y ← value b
+    z ← value c
+    some (token "float_mul_add" then format_token format then x then y then z)
+  float_tokens (rounding_cast _ from to a) = to_a_float from to a
+  float_tokens (cast from to a) = to_a_float from to a
+  float_tokens (saturating_cast from to a) = to_an_integer from to a
+  float_tokens (truncating_cast from to a) = to_an_integer from to a
+  float_tokens _ = none

@@ -6,9 +6,9 @@ An Android app that does the same work in three languages and shows the times si
 |---|---|
 | Rust | [src/main.rt](src/main.rt) from `rustc` with full optimization, like the native code of a fast app |
 | Java | [src/Bench.java](src/Bench.java) in Android's own runtime, which compiles it while it runs. Most ordinary apps are Java or Kotlin. |
-| Rattle | The same `src/main.rt` from stage 0, which is the only Rattle compiler for ARM and doesn't optimize |
+| Rattle | The same `src/main.rt` from stage 0, [with LLVM](../../../../bootstrap/arm64/README.md#with-llvm) for its code. Nothing is proved about that code. |
 
-Since Rust and Rattle share a source file, their difference is only the compiler's.
+Since Rust and Rattle share a source file, their difference is only the compiler's. Both use the same version of LLVM. An x86-64 build of the app has Rattle's plain code instead, which is far slower.
 
 ```sh
 ANTT=build/cargo/release/antt D8=path/to/build-tools/d8 tools/android/examples/benchmark/build.sh benchmark.apk
@@ -34,7 +34,24 @@ It doesn't measure how fast an app starts, draws or uses Android's services, nor
 
 ## Results
 
-On a phone, an A142 with Android 16:
+No phone has run the code from LLVM yet. These are the lowest times on a server's x86-64 processor, with desktop Java, and with the IR for ARM compiled for x86-64:
+
+| Microseconds | Rust | Java | Rattle |
+|---|---|---|---|
+| Calls | 39.8 | 59.5 | 7.1 |
+| Byte array | 65.8 | 77.2 | 61.4 |
+| Sorting | 362 | 378 | 323 |
+| Matrix | 5.5 | 11.6 | 5.3 |
+| Fractal | 201 | 187 | 199 |
+| Checksum | 90.6 | 82.3 | 111 |
+| Times as long as Rust, on average | 1 | 1.22 | 0.75 |
+| The same without Calls | 1 | 1.17 | 1.00 |
+
+Rattle is ahead in Calls because its compiler builds a few levels of a small recursive function into each other, which `rustc` doesn't. That is not a faster way to call. The ARM code of the loops in Checksum and Fractal is nearly the same as Rust's. Differences of some percent are noise.
+
+### Without LLVM
+
+On a phone, an A142 with Android 16, when the app still had stage 0's plain code:
 
 | Microseconds | Rust | Java | Rattle |
 |---|---|---|---|
@@ -46,6 +63,4 @@ On a phone, an A142 with Android 16:
 | Checksum | 129 | 132 | 14893 |
 | Times as long as Rust, on average | 1 | 1.2 | 71 |
 
-The x86-64 build of Rattle took 22 times as long as Rust on a server's processor. In an emulated ARM64 Android it was 16 to 19 times, so an emulator makes Rattle look much better than it is.
-
-Stage 0 keeps every variable in memory and does not optimize. This is its speed, and not that of Rattle's optimizing compiler, which has no ARM backend.
+In an emulated ARM64 Android it was 16 to 19 times, so an emulator makes slow code look much better than it is.
