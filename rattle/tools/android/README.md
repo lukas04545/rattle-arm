@@ -111,6 +111,6 @@ The rows about drawing, touch, Back and the runtime were all tried with the glue
 
 For the icon, a stand-in took the place of `su`, with SELinux permissive. Magisk and KernelSU are untested.
 
-Android 16 was Google's `aosp_atd` image, which has 4 KiB pages. No app has run on a real device yet, nor on a whole Android with 16 KiB pages.
+Android 16 was Google's `aosp_atd` image, which has 4 KiB pages. On a real phone, an A142 with Android 16, only the [benchmark](examples/benchmark/README.md#results) is known to have run, as an ordinary app. No app has run on a whole Android with 16 KiB pages.
 
 Google's emulator doesn't start an ARM64 image on an x86-64 computer, and its QEMU gets some vector code wrong there, which crashes Android's own Java runtime. If you see such crashes in an ARM64 image on x86-64, they aren't the app's.

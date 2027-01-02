@@ -32,18 +32,20 @@ Each language's tests run in a process of their own. The app asks for a test thr
 
 It doesn't measure how fast an app starts, draws or uses Android's services, nor more than one thread. For steady times, let the phone cool down, turn off battery saving, and keep the app in front. Times from an emulator say nothing about a phone.
 
-## What to expect
+## Results
 
-No phone has run it yet. The x86-64 builds of the Rust and Rattle programs took this long on a server's processor, with OpenJDK in place of Android's runtime:
+On a phone, an A142 with Android 16:
 
 | Microseconds | Rust | Java | Rattle |
 |---|---|---|---|
-| Calls | 51.6 | 81.2 | 530 |
-| Byte array | 76.3 | 105 | 1942 |
-| Sorting | 403 | 482 | 4187 |
-| Matrix | 7.0 | 12.7 | 1403 |
-| Fractal | 262 | 265 | 1892 |
-| Checksum | 106 | 92.0 | 3009 |
-| Times as long as Rust, on average | 1 | 1.3 | 22 |
+| Calls | 95.7 | 47.1 | 1934 |
+| Byte array | 128 | 131 | 7156 |
+| Sorting | 316 | 419 | 20061 |
+| Matrix | 12.6 | 34.3 | 7440 |
+| Fractal | 319 | 428 | 8382 |
+| Checksum | 129 | 132 | 14893 |
+| Times as long as Rust, on average | 1 | 1.2 | 71 |
+
+The x86-64 build of Rattle took 22 times as long as Rust on a server's processor. In an emulated ARM64 Android it was 16 to 19 times, so an emulator makes Rattle look much better than it is.
 
 Stage 0 keeps every variable in memory and does not optimize. This is its speed, and not that of Rattle's optimizing compiler, which has no ARM backend.
